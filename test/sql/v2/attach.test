@@ -1,0 +1,57 @@
+# name: test/sql/v2/attach.test
+# description: attaching a Unity Catalog, without a server to talk to
+# group: [v2]
+
+require unity_catalog
+
+statement error
+ATTACH 'cat' AS uc_missing (TYPE unity_catalog, SECRET 'no_such_secret');
+----
+Secret with name "no_such_secret" not found
+
+statement error
+ATTACH 'cat' AS uc_bogus (TYPE unity_catalog, BOGUS_OPTION 1);
+----
+<REGEX>:.*bogus_option.*
+
+statement error
+ATTACH 'cat' AS uc_irc (TYPE unity_catalog, USE_IRC_SCAN_PLAN true);
+----
+USE_IRC_SCAN_PLAN is not supported
+
+# Nothing listens on port 1: ATTACH logs the failed default-schema lookup and succeeds
+statement ok
+CREATE SECRET (TYPE unity_catalog, TOKEN 'secret-token', ENDPOINT 'http://127.0.0.1:1');
+
+statement ok
+ATTACH 'cat' AS uc (TYPE unity_catalog);
+
+statement error
+FROM uc.main.some_table;
+----
+Default schema for catalog 'uc' not found
+
+statement error
+FROM uc.some_schema.some_table;
+----
+<REGEX>:.*127\.0\.0\.1:1.*
+
+statement error
+CHECKPOINT uc;
+----
+unity_catalog_checkpoint_table
+
+statement ok
+DETACH uc;
+
+# The deprecated catalog type, with an explicit default schema
+statement ok
+ATTACH 'cat' AS uc_old (TYPE uc_catalog, DEFAULT_SCHEMA 'some_schema');
+
+statement error
+FROM uc_old.some_table;
+----
+<REGEX>:.*127\.0\.0\.1:1.*
+
+statement ok
+DETACH uc_old;

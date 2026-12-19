@@ -1,53 +1,51 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.5...3.29)
 
-# Set extension name here
-set(TARGET_NAME unity_catalog)
+project(unity_catalog)
 
-set(EXTENSION_NAME ${TARGET_NAME}_extension)
-set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
+# Unity Catalog is written against DuckDB's stable C++ API only
+# (tools/cpp/duckdb_cpp.hpp): it includes nothing of the engine. It is built
+# twice from the same sources: unity_catalog_extension, a static archive linked
+# into the DuckDB binaries, and unity_catalog_loadable_extension
+# (unity_catalog.duckdb_extension), which routes every engine call through the
+# extension vtable. Tables are read and written through the delta extension.
+# The sources of the engine-internal implementation in src/ are kept for
+# reference while the port is in progress, and are not built.
 
-project(${TARGET_NAME})
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Roaring is installed via vcpkg and used to decode Iceberg deletion-vector-v1
-# puffin blobs (see src/uc_puffin.cpp).
-find_package(roaring CONFIG REQUIRED)
-if(TARGET roaring::roaring-headers)
-  get_target_property(ROARING_INCLUDE_DIRS roaring::roaring-headers
-                      INTERFACE_INCLUDE_DIRECTORIES)
+# REST responses and Delta logs are JSON, parsed with the yyjson DuckDB vendors.
+# The static extension uses the copy linked into DuckDB, the loadable one
+# compiles its own.
+set(UC_INCLUDE_DIRS
+    ${CMAKE_CURRENT_LIST_DIR}/src/v2/include ${DUCKDB_MODULE_BASE_DIR}/tools/cpp
+    ${DUCKDB_MODULE_BASE_DIR}/third_party/yyjson/include)
+
+set(UC_EXTENSION_FILES src/v2/uc_v2_api.cpp src/v2/uc_v2_catalog.cpp
+                       src/v2/uc_v2_extension.cpp src/v2/uc_v2_util.cpp)
+
+build_static_extension_capi_unstable(unity_catalog "" ${UC_EXTENSION_FILES})
+target_include_directories(unity_catalog_extension PRIVATE ${UC_INCLUDE_DIRS})
+target_link_libraries(unity_catalog_extension duckdb_cpp_api duckdb_yyjson)
+
+set(UC_LOADABLE_FILES ${UC_EXTENSION_FILES}
+                      ${DUCKDB_MODULE_BASE_DIR}/third_party/yyjson/yyjson.cpp)
+if(EMSCRIPTEN OR WASM_LOADABLE_EXTENSIONS)
+  build_loadable_extension_capi_unstable(
+    unity_catalog "" ${UC_LOADABLE_FILES}
+    ${DUCKDB_MODULE_BASE_DIR}/tools/cpp/duckdb_cpp.cpp)
 else()
-  get_target_property(ROARING_INCLUDE_DIRS roaring::roaring
-                      INTERFACE_INCLUDE_DIRECTORIES)
+  build_loadable_extension_capi_unstable(unity_catalog "" ${UC_LOADABLE_FILES})
+  target_link_libraries(unity_catalog_loadable_extension
+                        duckdb_cpp_api_loadable)
 endif()
-if(NOT ROARING_INCLUDE_DIRS OR ROARING_INCLUDE_DIRS STREQUAL
-                               "ROARING_INCLUDE_DIRS-NOTFOUND")
-  set(ROARING_INCLUDE_DIRS "${roaring_DIR}/../../include")
-endif()
-include_directories(${ROARING_INCLUDE_DIRS})
-
-add_subdirectory(src)
-
-build_static_extension(${TARGET_NAME} ${ALL_OBJECT_FILES})
-build_loadable_extension(${TARGET_NAME} " " ${ALL_OBJECT_FILES})
-
-if(TARGET roaring::roaring-headers)
-  target_link_libraries(${EXTENSION_NAME} roaring::roaring
-                        roaring::roaring-headers roaring::roaring-headers-cpp)
-  target_link_libraries(${LOADABLE_EXTENSION_NAME} roaring::roaring
-                        roaring::roaring-headers roaring::roaring-headers-cpp)
-else()
-  target_link_libraries(${EXTENSION_NAME} roaring::roaring)
-  target_link_libraries(${LOADABLE_EXTENSION_NAME} roaring::roaring)
-endif()
-
-# C++ (Catch) unit tests for pure logic no sqllogictest .test can drive in
-# isolation. Standalone `unittest_cpp` runner, built with the extension -- see
-# test/functions/CMakeLists.txt.
-if(BUILD_UNITTESTS AND NOT EMSCRIPTEN)
-  add_subdirectory(test/functions)
-endif()
+target_compile_definitions(unity_catalog_loadable_extension
+                           PRIVATE DUCKDB_CPP_API_LOADABLE)
+target_include_directories(unity_catalog_loadable_extension
+                           PRIVATE ${UC_INCLUDE_DIRS})
 
 install(
-  TARGETS ${EXTENSION_NAME}
+  TARGETS unity_catalog_extension
   EXPORT "${DUCKDB_EXPORT_SET}"
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
