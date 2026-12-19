@@ -21,6 +21,15 @@ FROM __uc_commit_staged(catalog_name := 'nope', schema_name := 's', table_name :
 statement ok
 CREATE TABLE t (i INTEGER);
 
+# a bare name takes its catalog from `USE`, and there is none yet
+statement error
+FROM unity_catalog_checkpoint_table('t');
+----
+No catalog specified
+
+statement ok
+USE memory
+
 statement error
 FROM unity_catalog_checkpoint_table('t');
 ----

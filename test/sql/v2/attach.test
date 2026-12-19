@@ -14,10 +14,23 @@ ATTACH 'cat' AS uc_bogus (TYPE unity_catalog, BOGUS_OPTION 1);
 ----
 <REGEX>:.*bogus_option.*
 
-statement error
+# Scan planning is not ported: the option is taken, and tables read through their Delta log, as after a failed plan
+statement ok
+SET enable_logging = true;
+
+statement ok
 ATTACH 'cat' AS uc_irc (TYPE unity_catalog, USE_IRC_SCAN_PLAN true);
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE message LIKE 'ATTACH option USE_IRC_SCAN_PLAN is ignored%';
 ----
-USE_IRC_SCAN_PLAN is not supported
+1
+
+statement ok
+DETACH uc_irc;
+
+statement ok
+SET enable_logging = false;
 
 # Nothing listens on port 1: ATTACH logs the failed default-schema lookup and succeeds
 statement ok
@@ -30,6 +43,12 @@ statement error
 FROM uc.main.some_table;
 ----
 Default schema for catalog 'uc' not found
+
+# Without a default schema, the catalog alone names no schema
+statement error
+USE uc;
+----
+No catalog + schema named "uc" found
 
 statement error
 FROM uc.some_schema.some_table;

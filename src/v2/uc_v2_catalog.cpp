@@ -328,6 +328,12 @@ private:
 	void RefreshCredentials(Context &context, UCTableState &state);
 	//! Writes version 0 of a new table, registers it with UC and returns its entry
 	UCTableEntry &CreateNewTable(Context &context, UCTransaction &transaction, TableCreateInput &input);
+	//! Registers the EXTERNAL table whose version 0 `committed` describes. When UC refuses, the version 0 goes if UC
+	//! refused the name and nothing else is registered at the location, and stays with a warning otherwise.
+	void RegisterExternalTable(Context &context, const UCCommittedTable &committed, bool created_directory);
+	//! Who is registered at `location` in any schema of the catalog: empty when nobody is, "unknown: ..." when the
+	//! catalog cannot be listed
+	std::string RegisteredAt(Context &context, const std::string &location);
 
 	std::mutex lock;
 	bool loaded = false;
@@ -450,8 +456,9 @@ UCDatabase::UCDatabase(VirtualCatalog::AttachInput &input)
 	}
 	if (auto value = input.GetOption("use_irc_scan_plan")) {
 		if (!value->IsNull() && value->Cast(factory, factory.ParseType("BOOLEAN")).Get<bool>()) {
-			throw NotImplementedException("USE_IRC_SCAN_PLAN is not supported by this build of the unity_catalog "
-			                              "extension: tables are read through their Delta log");
+			UCLog(context, LogLevel::LOG_WARNING,
+			      "ATTACH option USE_IRC_SCAN_PLAN is ignored: this build does not plan scans through Iceberg REST, "
+			      "so tables are read through their Delta log");
 		}
 	}
 	if (input.GetOption("api_irc_endpoint_override")) {
@@ -471,7 +478,10 @@ UCDatabase::UCDatabase(VirtualCatalog::AttachInput &input)
 			UCLog(context, LogLevel::LOG_ERROR, std::string("api.GetDefaultSchema failed: ") + ex.what());
 		}
 	}
-	if (!default_schema.empty()) {
+	if (default_schema.empty()) {
+		// `USE <catalog>` then fails instead of selecting a schema that is not there
+		input.ClearDefaultSchema();
+	} else {
 		input.SetDefaultSchema(default_schema);
 	}
 }
@@ -840,20 +850,178 @@ UCCommittedTable WriteVersionZero(Context &context, VirtualSchemaEntry::TableCre
 	return committed;
 }
 
+bool IsAlreadyExists(const std::exception &ex) {
+	auto error = dynamic_cast<const Exception *>(&ex);
+	return error && error->GetCode() == DUCKDB_V2_ERROR_DATABASE_CATALOG &&
+	       std::string(ex.what()).find("already exists") != std::string::npos;
+}
+
+//! The `path` of every `add` action of a version 0, as the log spells it: relative to the table, URI-encoded
+std::vector<std::string> ReadAddPaths(Context &context, const std::string &version_zero) {
+	std::vector<std::string> result;
+	auto contents = ReadFile(context, version_zero);
+	size_t start = 0;
+	while (start < contents.size()) {
+		auto end = contents.find('\n', start);
+		if (end == std::string::npos) {
+			end = contents.size();
+		}
+		auto line = contents.substr(start, end - start);
+		start = end + 1;
+		if (line.find_first_not_of(" \t\r") == std::string::npos) {
+			continue;
+		}
+		auto doc = yyjson_read(line.c_str(), line.size(), YYJSON_READ_NOFLAG);
+		if (!doc) {
+			throw IOException("Could not read the committed Delta log at " + version_zero);
+		}
+		auto add = yyjson_obj_get(yyjson_doc_get_root(doc), "add");
+		auto path = add ? yyjson_obj_get(add, "path") : nullptr;
+		if (path && yyjson_is_str(path)) {
+			result.emplace_back(yyjson_get_str(path));
+		}
+		yyjson_doc_free(doc);
+	}
+	return result;
+}
+
+std::string UrlDecode(const std::string &text) {
+	std::string result;
+	for (size_t i = 0; i < text.size(); i++) {
+		if (text[i] == '%' && i + 2 < text.size() && isxdigit(static_cast<unsigned char>(text[i + 1])) &&
+		    isxdigit(static_cast<unsigned char>(text[i + 2]))) {
+			result += static_cast<char>(std::stoi(text.substr(i + 1, 2), nullptr, 16));
+			i += 2;
+		} else {
+			result += text[i];
+		}
+	}
+	return result;
+}
+
+//! Removes `directory` if it is a local directory holding nothing. Best effort.
+void TryRemoveEmptyDirectory(Context &context, const std::string &directory) {
+	try {
+		auto fs = context.GetFileSystem();
+		if (fs.Stat(directory) && fs.List(directory).GetEntryCount() == 0) {
+			fs.RemoveDirectory(directory);
+		}
+	} catch (std::exception &ex) {
+		UCLog(context, LogLevel::LOG_WARNING,
+		      "CreateTable could not remove the empty directory " + directory + ": " + ex.what());
+	}
+}
+
+void KeepUnregisteredVersionZero(Context &context, const std::string &qualified_name, const std::string &location,
+                                 const std::string &why) {
+	UCLog(context, LogLevel::LOG_WARNING,
+	      "CreateTable " + qualified_name + " kept the Delta table it committed at " + location + " (" + why +
+	          "); remove the location, or register it as an EXTERNAL table, before creating there again");
+}
+
+std::string UCSchema::RegisteredAt(Context &context, const std::string &location) {
+	auto &database = GetUCDatabase();
+	try {
+		for (auto &schema : api::GetSchemas(context, database.catalog_name, database.credentials)) {
+			for (auto &table :
+			     api::GetTables(context, database.catalog_name, schema.schema_name, database.credentials)) {
+				if (!table.storage_location.empty() &&
+				    RTrimSlash(NormalizeLocation(table.storage_location)) == location) {
+					return schema.schema_name + "." + table.name;
+				}
+			}
+		}
+	} catch (std::exception &ex) {
+		return std::string("unknown: the catalog could not be listed: ") + ex.what();
+	}
+	return std::string();
+}
+
+void UCSchema::RegisterExternalTable(Context &context, const UCCommittedTable &committed, bool created_directory) {
+	auto &database = GetUCDatabase();
+	auto qualified_name = database.catalog_name + "." + name + "." + committed.name;
+	auto &location = committed.location;
+	try {
+		api::CreateTable(context, database.catalog_name, name, committed, "EXTERNAL", database.credentials);
+		return;
+	} catch (std::exception &ex) {
+		if (!IsAlreadyExists(ex)) {
+			// A lost or unclear reply may hide a registration that went through; a refusal of the location (it overlaps
+			// managed storage) leaves open whether UC owns it
+			auto owner = RegisteredAt(context, location);
+			if (owner == name + "." + committed.name) {
+				UCLog(context, LogLevel::LOG_WARNING,
+				      "api.CreateTable " + qualified_name +
+				          " reported an error but the table is registered as written; treating it as created: " +
+				          ex.what());
+				return;
+			}
+			KeepUnregisteredVersionZero(context, qualified_name, location, ex.what());
+			throw;
+		}
+		// UC refused the name, so the registration did not land: the version 0 goes unless a table owns the location
+		auto owner = RegisteredAt(context, location);
+		if (!owner.empty()) {
+			KeepUnregisteredVersionZero(context, qualified_name, location, "a table is registered there: " + owner);
+			throw;
+		}
+		auto log_dir = location + "/_delta_log";
+		try {
+			auto fs = context.GetFileSystem();
+			idx_t removed = 0;
+			auto version_zero = log_dir + "/00000000000000000000.json";
+			if (fs.Exists(version_zero)) {
+				for (auto &path : ReadAddPaths(context, version_zero)) {
+					auto decoded = UrlDecode(path);
+					if (StartsWith(decoded, "/") || decoded.find("://") != std::string::npos ||
+					    NormalizeLocation(location + "/" + decoded).rfind(location + "/", 0) != 0) {
+						continue;
+					}
+					removed += fs.Remove(location + "/" + decoded) ? 1 : 0;
+				}
+			}
+			for (auto &file : fs.Glob(log_dir + "/00000000000000000000.*")) {
+				fs.Remove(file);
+			}
+			if (IsLocalLocation(location)) {
+				TryRemoveEmptyDirectory(context, log_dir);
+				if (created_directory) {
+					TryRemoveEmptyDirectory(context, location);
+				}
+			}
+			UCLog(context, LogLevel::LOG_DEBUG,
+			      "CreateTable " + qualified_name + " removed the unregistered version 0 at " + log_dir + " and " +
+			          std::to_string(removed) + " data files");
+		} catch (std::exception &cleanup) {
+			UCLog(context, LogLevel::LOG_WARNING,
+			      "CreateTable " + qualified_name + " could not remove the version 0 it wrote at " + log_dir +
+			          ", which blocks any later create there: " + cleanup.what());
+		}
+		Invalidate();
+		throw;
+	}
+}
+
 UCTableEntry &UCSchema::CreateNewTable(Context &context, UCTransaction &transaction, TableCreateInput &input) {
 	auto &database = GetUCDatabase();
 	auto table_name = std::string(input.GetName());
 	std::optional<std::string> location;
+	// Delta's table properties come from what UC asks for, never from the statement
 	std::vector<std::pair<std::string, std::string>> options;
 	for (auto &option : input.GetOptions()) {
+		if (Lower(option.first) != "location") {
+			throw CatalogError("Unrecognized option \"" + option.first + "\" for a table in a " + CATALOG_TYPE +
+			                   " catalog; CREATE TABLE takes \"location\", which asks for an external table");
+		}
 		if (option.second.IsNull()) {
-			throw BinderException("NULL is not a valid value for CREATE TABLE option '" + option.first + "'");
+			throw BinderException("NULL is not a valid CREATE TABLE location");
 		}
-		if (Lower(option.first) == "location") {
-			location = RTrimSlash(option.second.ToText());
-			continue;
+		auto text = option.second.ToText();
+		// UC would resolve a relative path against its own working directory, which no client can read
+		if (!StartsWith(text, "/") && text.find("://") == std::string::npos) {
+			throw BinderException("CREATE TABLE location must be an absolute path or a URI, found '" + text + "'");
 		}
-		options.emplace_back(option.first, option.second.ToText());
+		location = RTrimSlash(NormalizeLocation(text));
 	}
 	auto set_option = [&](const std::string &key, const std::string &value) {
 		for (auto &option : options) {
@@ -877,9 +1045,10 @@ UCTableEntry &UCSchema::CreateNewTable(Context &context, UCTransaction &transact
 			                   "' already holds a Delta table (its _delta_log has files); choose another "
 			                   "location");
 		}
+		auto created_directory = IsLocalLocation(*location) && !context.GetFileSystem().Stat(*location);
 		auto committed =
 		    WriteVersionZero(context, input, database.NextCreateName(), *location, attach_options, options);
-		api::CreateTable(context, database.catalog_name, name, committed, "EXTERNAL", database.credentials);
+		RegisterExternalTable(context, committed, created_directory);
 	} else {
 		// MANAGED: UC allocates the location and the table id, and says what the table has to be
 		auto staging = api::CreateStagingTable(context, database.catalog_name, name, table_name, database.credentials);
@@ -926,6 +1095,11 @@ auto UCSchema::CreateTable(TableCreateInput &input) -> VirtualTableEntry & {
 	CheckWritable(GetUCDatabase());
 	auto creating_as = transaction.creating_as;
 	transaction.creating_as = false;
+	if (input.IsReplace()) {
+		throw NotImplementedException(creating_as ? "CREATE OR REPLACE TABLE ... AS is not supported for tables in a "
+		                                            "Unity Catalog catalog"
+		                                          : "REPLACE ON CONFLICT in CreateTable");
+	}
 	auto &entry = CreateNewTable(context, transaction, input);
 	if (creating_as) {
 		transaction.created_as = &entry;
@@ -1120,12 +1294,34 @@ void CheckpointExec(TableFunction::ExecInput &input) {
 		catalog = parts[0];
 	}
 	if (catalog.empty() || schema_name.empty()) {
-		auto rows = FetchAll(context.ConnectInTransaction().Execute("SELECT current_database(), current_schema()"));
-		if (catalog.empty() && !rows.empty()) {
-			catalog = ValueText(rows[0][0]);
+		// The first entry of the search path the session's `USE` set, which names no catalog before any `USE`
+		auto rows = FetchAll(context.ConnectInTransaction().Execute("SELECT current_setting('search_path')"));
+		auto path = rows.empty() ? std::string() : ValueText(rows[0][0]);
+		bool quoted = false;
+		for (size_t i = 0; i < path.size(); i++) {
+			if (path[i] == '"') {
+				quoted = !quoted;
+			} else if (path[i] == ',' && !quoted) {
+				path = path.substr(0, i);
+				break;
+			}
 		}
-		if (schema_name.empty() && !rows.empty()) {
-			schema_name = ValueText(rows[0][1]);
+		std::vector<std::string> entry;
+		if (!path.empty()) {
+			entry = SplitQualifiedName(path);
+		}
+		std::string default_catalog, default_schema;
+		if (entry.size() == 1) {
+			default_schema = entry[0];
+		} else if (entry.size() >= 2) {
+			default_catalog = entry[0];
+			default_schema = entry[1];
+		}
+		if (catalog.empty()) {
+			catalog = default_catalog;
+		}
+		if (schema_name.empty()) {
+			schema_name = default_schema;
 		}
 	}
 	if (catalog.empty()) {
