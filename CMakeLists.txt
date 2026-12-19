@@ -21,12 +21,17 @@ set(UC_INCLUDE_DIRS
     ${CMAKE_CURRENT_LIST_DIR}/src/v2/include ${DUCKDB_MODULE_BASE_DIR}/tools/cpp
     ${DUCKDB_MODULE_BASE_DIR}/third_party/yyjson/include)
 
-set(UC_EXTENSION_FILES src/v2/uc_v2_api.cpp src/v2/uc_v2_catalog.cpp
-                       src/v2/uc_v2_extension.cpp src/v2/uc_v2_util.cpp)
+set(UC_EXTENSION_FILES
+    src/v2/uc_v2_api.cpp src/v2/uc_v2_catalog.cpp src/v2/uc_v2_extension.cpp
+    src/v2/uc_v2_scan.cpp src/v2/uc_v2_util.cpp)
+
+# Deletion vectors of planned scans are roaring bitmaps
+find_package(roaring CONFIG REQUIRED)
 
 build_static_extension_capi_unstable(unity_catalog "" ${UC_EXTENSION_FILES})
 target_include_directories(unity_catalog_extension PRIVATE ${UC_INCLUDE_DIRS})
-target_link_libraries(unity_catalog_extension duckdb_cpp_api duckdb_yyjson)
+target_link_libraries(unity_catalog_extension duckdb_cpp_api duckdb_yyjson
+                      roaring::roaring)
 
 set(UC_LOADABLE_FILES ${UC_EXTENSION_FILES}
                       ${DUCKDB_MODULE_BASE_DIR}/third_party/yyjson/yyjson.cpp)
@@ -43,6 +48,7 @@ target_compile_definitions(unity_catalog_loadable_extension
                            PRIVATE DUCKDB_CPP_API_LOADABLE)
 target_include_directories(unity_catalog_loadable_extension
                            PRIVATE ${UC_INCLUDE_DIRS})
+target_link_libraries(unity_catalog_loadable_extension roaring::roaring)
 
 install(
   TARGETS unity_catalog_extension

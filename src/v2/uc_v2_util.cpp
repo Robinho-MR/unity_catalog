@@ -556,13 +556,16 @@ std::vector<std::string> VendedSecretScopes(const std::string &location) {
 }
 
 void ApplyVendedCredentials(Context &context, const std::string &name, const std::string &location,
-                            const UCTableCredentials &credentials, const std::string &aws_region) {
+                            const UCTableCredentials &credentials, const std::string &aws_region,
+                            const std::string &persist_type) {
 	auto secret = Secret::Create(context.GetFactory());
 	if (!BuildVendedSecret(context, location, credentials, aws_region, secret)) {
 		// Credentials applied earlier may have left one; it would still be found first.
 		if (context.GetSecretByName(name)) {
 			auto connection = context.ConnectInTransaction();
-			auto result = connection.Execute("DROP TEMPORARY SECRET IF EXISTS " + SqlIdentifier(name));
+			// A transaction secret of the name is dropped before any other
+			auto scope = persist_type == "transaction" ? std::string() : Lower(persist_type) + " ";
+			auto result = connection.Execute("DROP " + scope + "SECRET IF EXISTS " + SqlIdentifier(name));
 			while (true) {
 				auto chunk = result.FetchChunk();
 				if (!chunk || chunk.GetRowCount() == 0) {
@@ -572,7 +575,7 @@ void ApplyVendedCredentials(Context &context, const std::string &name, const std
 		}
 		return;
 	}
-	secret.SetName(name).SetProvider("config").SetPersistType("temporary");
+	secret.SetName(name).SetProvider("config").SetPersistType(persist_type);
 	for (auto &scope : VendedSecretScopes(location)) {
 		secret.AddScope(scope);
 	}

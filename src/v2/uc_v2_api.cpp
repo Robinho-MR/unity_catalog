@@ -158,24 +158,44 @@ std::string JsonStringMap(const std::vector<std::pair<std::string, std::string>>
 //===--------------------------------------------------------------------===//
 // HTTP
 //===--------------------------------------------------------------------===//
-std::string FailureMessage(const std::string &url, const HttpResponse &response) {
-	return "Request to '" + url + "' failed (HTTP " + std::to_string(response.status) +
-	       ")\nResponse body: " + (response.body.empty() ? std::string("(empty)") : response.body);
+const char *MethodName(HttpMethod method) {
+	switch (method) {
+	case HttpMethod::HTTP_POST:
+		return "POST";
+	case HttpMethod::HTTP_DELETE:
+		return "DELETE";
+	case HttpMethod::HTTP_PUT:
+		return "PUT";
+	case HttpMethod::HTTP_HEAD:
+		return "HEAD";
+	case HttpMethod::HTTP_PATCH:
+		return "PATCH";
+	case HttpMethod::HTTP_OPTIONS:
+		return "OPTIONS";
+	default:
+		return "GET";
+	}
 }
 
-// Returns the full response (so callers can read the status), throwing on non-2xx. `tolerated` hands one failure
-// status back as a response instead: the body then carries an error the caller acts on rather than reports, which
-// only CheckError can tell apart.
-HttpResponse Request(Context &context, const std::string &url, const std::string &token,
-                     const std::string &body = std::string(), int32_t tolerated = 0) {
+std::string FailureMessage(HttpMethod method, const std::string &url, const HttpResponse &response) {
+	auto status = std::to_string(response.status);
+	auto what = response.error.empty()
+	                ? "Request returned HTTP " + status + " for HTTP " + MethodName(method) + " to '" + url + "'"
+	                : response.error;
+	return "Request to '" + url + "' failed (HTTP " + status + "): " + what +
+	       "\nResponse body: " + (response.body.empty() ? std::string("(empty)") : response.body);
+}
+
+HttpResponse SendOnce(Context &context, HttpMethod method, const std::string &url, const std::string &token,
+                      const std::string &body) {
 	// The built-in HTTP layer sends GET only: UC's writes POST, so they need httpfs
-	if (body.empty()) {
+	if (method == HttpMethod::HTTP_GET) {
 		context.GetInstanceRef().TryAutoloadExtension("httpfs");
 	} else {
 		context.AutoloadExtension("httpfs");
 	}
 	HttpRequest request;
-	request.method = body.empty() ? HttpMethod::HTTP_GET : HttpMethod::HTTP_POST;
+	request.method = method;
 	request.url = url;
 	request.body = body;
 	if (!token.empty()) {
@@ -184,11 +204,22 @@ HttpResponse Request(Context &context, const std::string &url, const std::string
 	request.headers.emplace_back("Content-Type", "application/json");
 	auto response = context.SendHttpRequest(request);
 	if (response.status == 0) {
-		throw IOException("Request to '" + url + "' failed: " + response.error);
+		throw IOException("Request to '" + url + "' failed: no response for HTTP " + MethodName(method) + " to '" +
+		                  url + "'" + (response.error.empty() ? std::string() : ": " + response.error));
 	}
+	return response;
+}
+
+// Returns the full response (so callers can read the status), throwing on non-2xx. `tolerated` hands one failure
+// status back as a response instead: the body then carries an error the caller acts on rather than reports, which
+// only CheckError can tell apart.
+HttpResponse Request(Context &context, const std::string &url, const std::string &token,
+                     const std::string &body = std::string(), int32_t tolerated = 0) {
+	auto method = body.empty() ? HttpMethod::HTTP_GET : HttpMethod::HTTP_POST;
+	auto response = SendOnce(context, method, url, token, body);
 	bool success = response.status >= 200 && response.status < 300;
 	if (!success && (tolerated == 0 || response.status != tolerated)) {
-		throw IOException(FailureMessage(url, response));
+		throw IOException(FailureMessage(method, url, response));
 	}
 	return response;
 }
@@ -270,7 +301,7 @@ void ThrowIfCreateFailed(const std::string &url, const HttpResponse &response, c
 	}
 	if (!IsSuccess(response)) {
 		// A 409 without UC's error body, e.g. from a proxy in front of it: report the status, not a missing field.
-		throw IOException(FailureMessage(url, response));
+		throw IOException(FailureMessage(HttpMethod::HTTP_POST, url, response));
 	}
 }
 
@@ -298,7 +329,7 @@ std::string AzureHostOf(const std::string &location) {
 //! The credentials in a storage credential's `config` map, as delta/v1 and Iceberg REST both vend them: `s3.*`,
 //! `gcs.oauth2.token` (Iceberg REST) or `gcs.oauth-token` (delta/v1), `adls.sas-token.<host>` (Iceberg REST) or
 //! `azure.sas-token` (delta/v1), and `client.region`. Of several Azure hosts, the one in `prefix` is taken.
-UCTableCredentials CredentialsFromConfig(const std::map<std::string, std::string> &config, const std::string &prefix) {
+UCTableCredentials ConfigCredentials(const std::map<std::string, std::string> &config, const std::string &prefix) {
 	auto get = [&config](const std::string &key) {
 		auto it = config.find(key);
 		return it != config.end() ? it->second : std::string();
@@ -360,7 +391,7 @@ UCTableCredentials ReadStorageCredentials(yyjson_val *root) {
 			config.emplace(k, v);
 		}
 	}
-	return CredentialsFromConfig(config, GetString(first, "prefix", false));
+	return ConfigCredentials(config, GetString(first, "prefix", false));
 }
 
 //! The credentials of a temporary-table-credentials response: one object per cloud, at most one of them present.
@@ -552,7 +583,14 @@ bool TableExists(Context &context, const std::string &catalog, const std::string
 	auto url = credentials.endpoint + "/api/2.1/unity-catalog/tables/" + TableName(catalog, schema, table);
 	UCLog(context, LogLevel::LOG_DEBUG, "api.TableExists " + TableName(catalog, schema, table));
 	auto response = Request(context, url, credentials.token, std::string(), 404);
-	return response.status != 404;
+	if (response.status == 404) {
+		return false;
+	}
+	// A table's info carries its name; a server that answers an unknown name with something else has no table there
+	JsonDocument doc(response.body);
+	auto *root = doc.Root();
+	auto *found = root && yyjson_is_obj(root) ? yyjson_obj_get(root, "name") : nullptr;
+	return found && yyjson_is_str(found);
 }
 
 UCCommitsResult LoadTable(Context &context, const std::string &catalog, const std::string &schema,
@@ -687,8 +725,9 @@ UCStagingTable CreateStagingTable(Context &context, const std::string &catalog, 
 	return result;
 }
 
-void CreateTable(Context &context, const std::string &catalog, const std::string &schema, const UCCommittedTable &table,
-                 const std::string &table_type, const UCCredentials &credentials) {
+std::string CreateTable(Context &context, const std::string &catalog, const std::string &schema,
+                        const UCCommittedTable &table, const std::string &table_type,
+                        const UCCredentials &credentials) {
 	auto name = TableName(catalog, schema, table.name);
 	auto url = DeltaSchemaUrl(credentials, catalog, schema) + "/tables";
 	auto body = R"({"name": )" + JsonQuote(table.name) + R"(, "location": )" + JsonQuote(table.location) +
@@ -703,6 +742,22 @@ void CreateTable(Context &context, const std::string &catalog, const std::string
 	// An external table has no staging call to find its name taken, so the 409 comes from here.
 	auto response = Request(context, url, credentials.token, body, 409);
 	ThrowIfCreateFailed(url, response, table.name, "Failed to create table " + name);
+	JsonDocument doc(response.body);
+	auto *metadata = doc.doc ? yyjson_obj_get(doc.Root(), "metadata") : nullptr;
+	return metadata && yyjson_is_obj(metadata) ? GetString(metadata, "table-uuid", false) : std::string();
+}
+
+HttpResponse Send(Context &context, HttpMethod method, const std::string &url, const std::string &token,
+                  const std::string &body) {
+	auto response = SendOnce(context, method, url, token, body);
+	if (response.status < 200 || response.status >= 300) {
+		throw IOException(FailureMessage(method, url, response));
+	}
+	return response;
+}
+
+UCTableCredentials CredentialsFromConfig(const std::map<std::string, std::string> &config, const std::string &prefix) {
+	return ConfigCredentials(config, prefix);
 }
 
 UCTableCredentials GetTableCredentials(Context &context, const std::string &catalog, const std::string &schema,

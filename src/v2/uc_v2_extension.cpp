@@ -10,4 +10,5 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	uc_v2::RegisterCatalog(extension, factory);
 	uc_v2::RegisterCommitFunction(extension, factory);
 	uc_v2::RegisterCheckpointFunctions(extension, factory);
+	uc_v2::RegisterScanFunctions(extension, factory);
 }

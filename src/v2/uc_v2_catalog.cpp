@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <functional>
+#include <set>
 
 namespace uc_v2 {
 
@@ -219,8 +221,13 @@ struct UCTableState {
 		// Databricks' preview spelling, then the GA / OSS UC v0.5+ one
 		return HasDeltaFeature("catalogOwned-preview") || HasDeltaFeature("catalogManaged");
 	}
+	bool IsDelta() const {
+		return Lower(table.data_source_format) == "delta";
+	}
 
 	UCTable table;
+	//! UC has the name, but its listing does not: nothing is known of the table
+	bool unlisted = false;
 	//! Guards everything below
 	std::mutex lock;
 	//! The generation of the hidden database the current entry forwards to
@@ -230,8 +237,26 @@ struct UCTableState {
 	bool dirty = false;
 	std::string etag;
 	std::optional<int64_t> backfilled_version;
-	//! Every entry handed out, which DuckDB may still hold; the last is the current one
+	//! Every forwarding entry handed out, which DuckDB may still hold; the last is the current one
 	std::vector<std::unique_ptr<UCTableEntry>> entries;
+	//! Every other entry handed out: planned scans, and the report standing in for a table that cannot be read
+	std::vector<std::unique_ptr<UCTableEntry>> other_entries;
+};
+
+//! A CREATE TABLE ... AS whose table is written once its rows have all arrived
+struct PendingCreateAs {
+	std::string name;
+	bool if_not_exists = false;
+	//! EXTERNAL: where the statement put it
+	std::optional<std::string> location;
+	bool created_directory = false;
+	//! MANAGED: what UC staged
+	std::optional<UCStagingTable> staging;
+	std::vector<std::pair<std::string, std::string>> options;
+	std::vector<std::string> partitions;
+	std::vector<std::string> column_names;
+	std::vector<LogicalType> column_types;
+	UCTableEntry *entry = nullptr;
 };
 
 class UCTransaction : public VirtualCatalogTransaction {
@@ -243,11 +268,14 @@ public:
 
 	//! The entry each table was resolved to in this transaction: it keeps reading the database it first read
 	std::unordered_map<UCTableState *, UCTableEntry *> resolved;
+	//! The same for a lookup without an AT clause that a planned scan or the report serves
+	std::unordered_map<UCTableState *, UCTableEntry *> planned;
 	//! Set by PlanCreateTableAs, for the CreateTable that follows it
 	bool creating_as = false;
-	//! The table a CREATE TABLE ... AS created, and the types its rows arrive in
-	UCTableEntry *created_as = nullptr;
-	std::vector<LogicalType> created_as_types;
+	//! The CREATE TABLE ... AS whose rows are arriving
+	std::unique_ptr<PendingCreateAs> pending_as;
+	//! A CREATE TABLE IF NOT EXISTS ... AS that found the table taken: its rows go nowhere
+	bool discard_as = false;
 };
 
 class UCDatabase : public VirtualDatabase {
@@ -276,6 +304,10 @@ public:
 	std::string NextCreateName() {
 		return "__unity_catalog_internal_create_" + attach_name + "_" + std::to_string(++create_counter);
 	}
+	//! Whether scans may be planned through Iceberg REST right now
+	bool ShouldTryScanPlan() const {
+		return use_scan_plan && scan_plan_gate->ShouldTry();
+	}
 
 	//! The name the database is attached under
 	std::string attach_name;
@@ -284,6 +316,11 @@ public:
 	UCCredentials credentials;
 	bool read_only = false;
 	std::string default_schema;
+	//! USE_IRC_SCAN_PLAN, and the Iceberg REST endpoint scans are planned through
+	bool use_scan_plan = false;
+	std::string scan_plan_endpoint;
+	std::shared_ptr<ScanPlanGate> scan_plan_gate;
+	VirtualScanFunction scan_function;
 
 private:
 	void EnsureLoaded(Context &context);
@@ -313,10 +350,15 @@ public:
 	void Invalidate() {
 		std::lock_guard<std::mutex> guard(lock);
 		loaded = false;
+		absent.clear();
 	}
-	//! The entry for `state` this transaction resolves to, its hidden database attached
-	UCTableEntry &Resolve(Context &context, UCTransaction &transaction, UCTableState &state);
+	//! The entry for `state` this transaction resolves to: a planned scan, or the hidden database attached
+	UCTableEntry &Resolve(Context &context, UCTransaction &transaction, UCTableState &state, bool time_travel,
+	                      bool for_delta = false);
 	std::vector<UCTableState *> AllStates();
+	//! Writes the table a CREATE TABLE ... AS created with its rows, read from `rows` on `connection`, and registers
+	//! it. False when IF NOT EXISTS found the name taken meanwhile, and nothing was created.
+	bool FinishCreateAs(Context &context, PendingCreateAs &pending, Connection &connection, const std::string &rows);
 
 	std::string name;
 
@@ -326,11 +368,22 @@ private:
 	std::string HiddenName(const UCTableState &state, uint64_t generation) const;
 	void Attach(Context &context, UCTableState &state, const std::string &hidden);
 	void RefreshCredentials(Context &context, UCTableState &state);
-	//! Writes version 0 of a new table, registers it with UC and returns its entry
-	UCTableEntry &CreateNewTable(Context &context, UCTransaction &transaction, TableCreateInput &input);
-	//! Registers the EXTERNAL table whose version 0 `committed` describes. When UC refuses, the version 0 goes if UC
-	//! refused the name and nothing else is registered at the location, and stays with a warning otherwise.
-	void RegisterExternalTable(Context &context, const UCCommittedTable &committed, bool created_directory);
+	//! An entry of the columns UC reports that is not read through Delta: a planned scan, or one refusing reads
+	UCTableEntry &OtherEntry(Context &context, UCTableState &state, std::unique_ptr<UCTableEntry> entry);
+	//! Validates a CREATE TABLE and, for a managed table, stages it. False when IF NOT EXISTS found the name taken.
+	bool PrepareCreate(Context &context, TableCreateInput &input, PendingCreateAs &create);
+	//! Registers what version 0 at the create's location says, recovering a registration whose reply was lost. False
+	//! when IF NOT EXISTS found the name taken meanwhile.
+	bool RegisterCreate(Context &context, const PendingCreateAs &create, const UCCommittedTable &committed,
+	                    bool wrote_version_zero);
+	//! The table IF NOT EXISTS found under the name
+	UCTableEntry &ExistingTable(Context &context, UCTransaction &transaction, const std::string &table_name);
+	//! Lists a table this session created until UC's listing has it
+	void AddCreated(const UCCommittedTable &committed, const std::string &table_type, const std::string &table_id);
+	UCTableState &AddUnlisted(const std::string &table_name);
+	//! Removes an unregistered version 0 at `location`, unless a table UC lists is registered there
+	void RemoveUnregisteredVersionZero(Context &context, const std::string &qualified_name, const std::string &location,
+	                                   bool created_directory);
 	//! Who is registered at `location` in any schema of the catalog: empty when nobody is, "unknown: ..." when the
 	//! catalog cannot be listed
 	std::string RegisteredAt(Context &context, const std::string &location);
@@ -340,85 +393,296 @@ private:
 	std::map<std::string, std::shared_ptr<UCTableState>> tables;
 	//! Tables a later listing no longer has: their entries must outlive the transactions that hold them
 	std::vector<std::shared_ptr<UCTableState>> dropped;
+	//! Tables this session created, kept until the listing has them
+	std::set<std::string> created;
+	//! Names UC said it does not have, until the tables are listed again
+	std::set<std::string> absent;
+	//! The entries CREATE TABLE ... AS hands out before its table exists
+	std::vector<std::unique_ptr<UCTableEntry>> creating;
 };
 
 //===--------------------------------------------------------------------===//
 // The table entry
 //===--------------------------------------------------------------------===//
-VirtualTableInfo MakeTableInfo(Context &context, const UCTable &table, const std::string &hidden) {
-	auto &factory = context.GetFactory();
-	VirtualTableInfo info(table.name);
+//! The type a reported column lists as: a type this build cannot read lists as UNKNOWN
+LogicalType ListedType(Factory &factory, const UCColumn &column) {
+	try {
+		return factory.ParseType(ColumnType(column));
+	} catch (std::exception &) {
+	}
+	try {
+		return factory.CreateType(LogicalTypeId::UNKNOWN);
+	} catch (std::exception &) {
+		return factory.ParseType("VARCHAR");
+	}
+}
+
+std::vector<UCColumn> OrderedColumns(const UCTable &table) {
 	auto columns = table.columns;
 	// `position` is the API's ordering contract; stable, so ties keep their listed order
 	std::stable_sort(columns.begin(), columns.end(),
 	                 [](const UCColumn &left, const UCColumn &right) { return left.position < right.position; });
+	return columns;
+}
+
+VirtualTableInfo ReportedTableInfo(Context &context, const UCTable &table) {
+	auto &factory = context.GetFactory();
+	VirtualTableInfo info(table.name);
+	auto columns = OrderedColumns(table);
 	for (auto &column : columns) {
-		// The scan binds to the Delta log, so a reported type this build cannot read only shows in the listing
-		LogicalType type = factory.ParseType("VARCHAR");
-		try {
-			type = factory.ParseType(ColumnType(column));
-		} catch (std::exception &) {
-		}
-		info.AddColumn(column.name, std::move(type));
+		info.AddColumn(column.name, ListedType(factory, column));
 	}
 	if (columns.empty()) {
 		info.AddColumn("__unknown", factory.ParseType("VARCHAR"));
 	}
+	return info;
+}
+
+VirtualTableInfo MakeTableInfo(Context &context, const UCTable &table, const std::string &hidden) {
+	auto info = ReportedTableInfo(context, table);
 	info.SetForward(hidden, "main", table.name);
 	return info;
 }
 
-//! The rows of a CREATE TABLE ... AS, inserted into the table it created once they all arrived
-class UCCreateAsInsert : public VirtualTableModification {
+enum class UCEntryKind : uint8_t {
+	//! Forwards to the hidden Delta database
+	FORWARD,
+	//! Read by a scan planned through Iceberg REST
+	PLANNED,
+	//! The report stands in for a table that cannot be read: a read fails with `refusal`
+	REFUSED,
+	//! The table a CREATE TABLE ... AS creates, until its rows have arrived
+	CREATING,
+};
+
+//! A modification that drops the rows: a CREATE TABLE IF NOT EXISTS ... AS whose table was there
+class UCDiscardRows : public VirtualTableModification {
 public:
-	UCCreateAsInsert(Context &context, const std::string &target, std::vector<LogicalType> types)
-	    : connection(context.Connect()),
-	      appender(connection, "INSERT INTO " + target + " SELECT * FROM __uc_rows", std::move(types), "__uc_rows") {
+	void Sink(SinkInput &input) override {
+	}
+	void Finalize(FinalizeInput &input) override {
+		input.SetRowCount(0);
+	}
+};
+
+//! The rows of a CREATE TABLE ... AS, kept in a temporary table (which spills like any other) of a connection of its
+//! own, and written with the table's version 0 once they all arrived
+class UCCreateAsBuffer : public VirtualTableModification {
+public:
+	UCCreateAsBuffer(Context &context, UCSchema &schema_p, std::unique_ptr<PendingCreateAs> pending_p)
+	    : schema(schema_p), pending(std::move(pending_p)), connection(context.Connect()) {
+		std::string columns;
+		for (idx_t i = 0; i < pending->column_names.size(); i++) {
+			columns +=
+			    (i ? ", " : "") + SqlIdentifier(pending->column_names[i]) + " " + pending->column_types[i].ToText();
+		}
+		connection.Execute("CREATE TEMPORARY TABLE " + std::string(ROWS) + " (" + columns + ")").Drain();
+		appender = std::make_unique<Appender>(connection, std::string("temp.main.") + ROWS);
 	}
 
 	void Sink(SinkInput &input) override {
 		auto chunk = input.GetChunk();
 		std::lock_guard<std::mutex> guard(lock);
 		row_count += chunk.GetRowCount();
-		appender.AppendChunk(chunk);
+		appender->AppendChunk(chunk);
 	}
 
 	void Finalize(FinalizeInput &input) override {
 		std::lock_guard<std::mutex> guard(lock);
-		if (row_count > 0) {
-			// One statement of its own: the delta extension commits it as the table's version 1
-			appender.Flush();
-		}
-		input.SetRowCount(row_count);
+		appender->Flush();
+		appender.reset();
+		auto created = schema.FinishCreateAs(input.GetContext(), *pending, connection, ROWS);
+		input.SetRowCount(created ? row_count : 0);
 	}
 
 private:
+	static constexpr const char *ROWS = "__unity_catalog_ctas_rows";
+
+	UCSchema &schema;
+	std::unique_ptr<PendingCreateAs> pending;
 	Connection connection;
-	Appender appender;
+	std::unique_ptr<Appender> appender;
 	std::mutex lock;
 	idx_t row_count = 0;
 };
 
 class UCTableEntry : public VirtualTableEntry {
 public:
-	UCTableEntry(UCSchema &schema, const VirtualTableInfo &info, std::string hidden_p)
-	    : VirtualTableEntry(schema, info), hidden(std::move(hidden_p)) {
+	UCTableEntry(UCSchema &schema, const VirtualTableInfo &info, UCEntryKind kind_p, std::string hidden_p = {})
+	    : VirtualTableEntry(schema, info), kind(kind_p), hidden(std::move(hidden_p)) {
+	}
+
+	void BindScan(ScanBindInput &input) override {
+		switch (kind) {
+		case UCEntryKind::PLANNED:
+			BindPlannedScan(input, planned);
+			return;
+		case UCEntryKind::REFUSED:
+			BindScanRefusal();
+			return;
+		default:
+			throw InternalException("A Unity Catalog table is read through its Delta table");
+		}
 	}
 
 	auto BeginModification(ModifyBeginInput &input) -> std::unique_ptr<VirtualTableModification> override {
 		auto &transaction = input.GetTransaction().Cast<UCTransaction>();
-		if (transaction.created_as != this) {
-			throw InternalException("A Unity Catalog table is modified through its Delta table, not directly");
+		if (transaction.pending_as && transaction.pending_as->entry == this) {
+			auto &schema = GetSchema().Cast<UCSchema>();
+			return std::make_unique<UCCreateAsBuffer>(input.GetContext(), schema, std::move(transaction.pending_as));
 		}
-		auto types = std::move(transaction.created_as_types);
-		transaction.created_as = nullptr;
-		auto target = SqlIdentifier(hidden) + ".main." + SqlIdentifier(std::string(GetName()));
-		return std::make_unique<UCCreateAsInsert>(input.GetContext(), target, std::move(types));
+		if (transaction.discard_as) {
+			transaction.discard_as = false;
+			return std::make_unique<UCDiscardRows>();
+		}
+		if (kind == UCEntryKind::PLANNED) {
+			throw NotImplementedException("Table '" + std::string(GetName()) +
+			                              "' is read through a scan plan: attach the catalog without "
+			                              "USE_IRC_SCAN_PLAN to modify it");
+		}
+		if (kind == UCEntryKind::REFUSED) {
+			BindScanRefusal();
+		}
+		throw InternalException("A Unity Catalog table is modified through its Delta table, not directly");
 	}
 
-	//! The hidden database this entry forwards to
+	void BindScanRefusal() const {
+		if (refusal_is_catalog) {
+			throw CatalogError(refusal);
+		}
+		throw NotImplementedException(refusal);
+	}
+
+	UCEntryKind kind;
+	//! The hidden database a forwarding entry forwards to
 	std::string hidden;
+	PlannedScanData planned;
+	std::string refusal;
+	bool refusal_is_catalog = false;
 };
+
+//===--------------------------------------------------------------------===//
+// What the report says about reading a table
+//===--------------------------------------------------------------------===//
+std::string DeltaCannotReadReason(const UCTable &table) {
+	return "Table '" + table.name + "' is registered in Unity Catalog at '" + table.storage_location +
+	       "', but no Delta table was found there";
+}
+
+//! Throws where the report cannot stand in for a schema read from the table itself: a column of a type this build
+//! cannot read, or an interval column, which only duckdb-delta's read of the log decodes
+void ThrowIfReportCannotStandIn(const UCTable &table) {
+	std::vector<std::pair<std::string, std::string>> unreadable;
+	std::vector<std::pair<std::string, std::string>> intervals;
+	for (auto &column : OrderedColumns(table)) {
+		try {
+			(void)ColumnType(column);
+		} catch (std::exception &) {
+			unreadable.emplace_back(column.name, column.type_text);
+			continue;
+		}
+		if (ColumnHasInterval(column)) {
+			intervals.emplace_back(column.name, column.type_text);
+		}
+	}
+	if (!unreadable.empty()) {
+		throw NotImplementedException("Table '" + table.name + "' has " + std::to_string(unreadable.size()) +
+		                              " column(s) with a type this build cannot read; the first is '" +
+		                              unreadable[0].first + "', which Unity Catalog reports as '" +
+		                              unreadable[0].second + "'");
+	}
+	if (intervals.empty()) {
+		return;
+	}
+	auto prefix = "Table '" + table.name + "' has interval column '" + intervals[0].first +
+	              "', which Unity Catalog reports as '" + intervals[0].second + "'; ";
+	if (Lower(table.data_source_format) != "delta") {
+		throw NotImplementedException(prefix +
+		                              "interval columns are read only from a Delta table, and its format is '" +
+		                              table.data_source_format + "'");
+	}
+	throw NotImplementedException(prefix +
+	                              "interval columns are read through the table's Delta log, and there is none at '" +
+	                              table.storage_location + "' yet");
+}
+
+//! A planned scan reads the files with parquet alone, mapped by position onto the reported columns. Spark leaves
+//! partition columns out of the files, and a mapped table's files lay out its columns as they were, so such a Delta
+//! table reads through its log; so does one with an interval column. A table that is not Delta has no log.
+bool ScanPlanCanRead(const UCTable &table) {
+	if (Lower(table.data_source_format) != "delta") {
+		return true;
+	}
+	for (auto &column : table.columns) {
+		if (column.is_partition_column || ColumnHasInterval(column)) {
+			return false;
+		}
+	}
+	auto mode = table.properties.find("delta.columnMapping.mode");
+	return mode == table.properties.end() || mode->second == "none";
+}
+
+std::string DescribeColumns(const std::vector<std::pair<std::string, std::string>> &columns) {
+	std::string result;
+	for (auto &column : columns) {
+		result += (result.empty() ? "" : ", ") + column.first + " " + column.second;
+	}
+	return result;
+}
+
+//! The columns of the hidden database's table, or nothing when the Delta log holds no table
+std::optional<std::vector<std::pair<std::string, std::string>>> LogColumns(Context &context, const std::string &hidden,
+                                                                           const std::string &table) {
+	auto connection = context.Connect();
+	std::optional<QueryResult> result;
+	try {
+		result.emplace(connection.Execute("SELECT * FROM " + SqlIdentifier(hidden) + ".main." + SqlIdentifier(table) +
+		                                  " LIMIT 0"));
+	} catch (Exception &ex) {
+		if (ex.GetCode() == DUCKDB_V2_ERROR_DATABASE_CATALOG &&
+		    std::string(ex.what()).find("does not exist") != std::string::npos) {
+			return std::nullopt;
+		}
+		throw;
+	}
+	auto schema = result->GetSchema();
+	std::vector<std::pair<std::string, std::string>> columns;
+	for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
+		columns.emplace_back(std::string(schema.GetFieldName(i)), schema.GetFieldType(i).ToText());
+	}
+	result->Drain();
+	return columns;
+}
+
+//! The columns of a Delta schema string, as UC would report them
+std::vector<UCColumn> ColumnsOfSchema(const std::string &schema_json, const std::vector<std::string> &partitions) {
+	std::vector<UCColumn> result;
+	auto doc = yyjson_read(schema_json.c_str(), schema_json.size(), YYJSON_READ_NOFLAG);
+	if (!doc) {
+		return result;
+	}
+	size_t idx, max;
+	yyjson_val *field;
+	yyjson_arr_foreach(yyjson_obj_get(yyjson_doc_get_root(doc), "fields"), idx, max, field) {
+		auto name = yyjson_obj_get(field, "name");
+		if (!name || !yyjson_is_str(name)) {
+			continue;
+		}
+		UCColumn column;
+		column.name = yyjson_get_str(name);
+		size_t length = 0;
+		auto json = yyjson_val_write(field, YYJSON_WRITE_NOFLAG, &length);
+		if (json) {
+			column.type_json.assign(json, length);
+			free(json);
+		}
+		column.position = static_cast<int64_t>(result.size());
+		column.is_partition_column = std::find(partitions.begin(), partitions.end(), column.name) != partitions.end();
+		result.push_back(std::move(column));
+	}
+	yyjson_doc_free(doc);
+	return result;
+}
 
 //===--------------------------------------------------------------------===//
 // The database
@@ -444,7 +708,8 @@ std::string SecretText(const Secret &secret, const char *key) {
 
 UCDatabase::UCDatabase(VirtualCatalog::AttachInput &input)
     : VirtualDatabase(input), attach_name(input.GetName()), catalog_name(input.GetPath()),
-      read_only(input.IsReadOnly()) {
+      read_only(input.IsReadOnly()), scan_plan_gate(std::make_shared<ScanPlanGate>()),
+      scan_function(*this, MakePlannedScanFunction(input.GetContext().GetFactory())) {
 	auto &context = input.GetContext();
 	auto &factory = context.GetFactory();
 	std::string secret_name;
@@ -455,22 +720,20 @@ UCDatabase::UCDatabase(VirtualCatalog::AttachInput &input)
 		default_schema = ValueText(*value);
 	}
 	if (auto value = input.GetOption("use_irc_scan_plan")) {
-		if (!value->IsNull() && value->Cast(factory, factory.ParseType("BOOLEAN")).Get<bool>()) {
-			UCLog(context, LogLevel::LOG_WARNING,
-			      "ATTACH option USE_IRC_SCAN_PLAN is ignored: this build does not plan scans through Iceberg REST, "
-			      "so tables are read through their Delta log");
-		}
+		use_scan_plan = !value->IsNull() && value->Cast(factory, factory.ParseType("BOOLEAN")).Get<bool>();
 	}
-	if (input.GetOption("api_irc_endpoint_override")) {
-		UCLog(
-		    context, LogLevel::LOG_WARNING,
-		    "ATTACH option API_IRC_ENDPOINT_OVERRIDE is ignored: this build does not plan scans through Iceberg REST");
+	std::string endpoint_override;
+	if (auto value = input.GetOption("api_irc_endpoint_override")) {
+		// A test escape hatch; users opt in with USE_IRC_SCAN_PLAN and the endpoint derives from UC's
+		endpoint_override = RTrimSlash(ValueText(*value));
 	}
 	if (auto secret = FindCatalogSecret(context, secret_name)) {
 		credentials.token = SecretText(*secret, "token");
 		credentials.endpoint = RTrimSlash(SecretText(*secret, "endpoint"));
 		credentials.aws_region = SecretText(*secret, "aws_region");
 	}
+	scan_plan_endpoint =
+	    endpoint_override.empty() ? credentials.endpoint + "/api/2.1/unity-catalog/iceberg-rest" : endpoint_override;
 	if (default_schema.empty()) {
 		try {
 			default_schema = api::GetDefaultSchema(context, credentials);
@@ -564,13 +827,22 @@ void UCSchema::EnsureLoaded(Context &context) {
 		if (table.name.empty()) {
 			continue;
 		}
+		created.erase(table.name);
 		auto existing = tables.find(table.name);
-		if (existing != tables.end() && existing->second->table.table_id == table.table_id) {
+		if (existing != tables.end() && !existing->second->unlisted &&
+		    existing->second->table.table_id == table.table_id) {
 			fresh.emplace(table.name, existing->second);
 			continue;
 		}
 		auto table_name = table.name;
 		fresh.emplace(table_name, std::make_shared<UCTableState>(std::move(table)));
+	}
+	// What this session created stays until the listing has it
+	for (auto &table_name : created) {
+		auto existing = tables.find(table_name);
+		if (existing != tables.end() && !fresh.count(table_name)) {
+			fresh.emplace(table_name, existing->second);
+		}
 	}
 	for (auto &entry : tables) {
 		auto it = fresh.find(entry.first);
@@ -601,6 +873,58 @@ UCTableState *UCSchema::FindState(Context &context, const std::string &table_nam
 	return it == tables.end() ? nullptr : it->second.get();
 }
 
+void UCSchema::AddCreated(const UCCommittedTable &committed, const std::string &table_type,
+                          const std::string &table_id) {
+	auto &database = GetUCDatabase();
+	UCTable table;
+	table.table_id = table_id;
+	table.name = committed.name;
+	table.catalog_name = database.catalog_name;
+	table.schema_name = name;
+	table.table_type = table_type;
+	table.data_source_format = "DELTA";
+	table.storage_location = committed.location;
+	table.columns = ColumnsOfSchema(committed.schema_json, committed.partition_columns);
+	// As UC derives them from the protocol and the configuration
+	for (auto &property : committed.properties) {
+		table.properties[property.first] = property.second;
+	}
+	for (auto features : {&committed.reader_features, &committed.writer_features}) {
+		for (auto &feature : *features) {
+			table.properties["delta.feature." + feature] = "supported";
+		}
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	absent.erase(committed.name);
+	auto existing = tables.find(committed.name);
+	if (existing != tables.end()) {
+		if (!existing->second->unlisted && existing->second->table.table_id == table_id && !table_id.empty()) {
+			return;
+		}
+		dropped.push_back(existing->second);
+	}
+	tables[committed.name] = std::make_shared<UCTableState>(std::move(table));
+	created.insert(committed.name);
+}
+
+UCTableState &UCSchema::AddUnlisted(const std::string &table_name) {
+	auto &database = GetUCDatabase();
+	std::lock_guard<std::mutex> guard(lock);
+	auto existing = tables.find(table_name);
+	if (existing != tables.end()) {
+		return *existing->second;
+	}
+	UCTable table;
+	table.name = table_name;
+	table.catalog_name = database.catalog_name;
+	table.schema_name = name;
+	auto state = std::make_shared<UCTableState>(std::move(table));
+	state->unlisted = true;
+	auto &result = *state;
+	tables[table_name] = std::move(state);
+	return result;
+}
+
 std::string UCSchema::HiddenName(const UCTableState &state, uint64_t generation) const {
 	// Named after the attachment, not the catalog: one catalog can be attached twice
 	auto result = "__unity_catalog_internal_" + GetUCDatabase().attach_name + "_" + name + "_" + state.table.name;
@@ -611,10 +935,16 @@ std::string UCSchema::HiddenName(const UCTableState &state, uint64_t generation)
 UCTableEntry &UCSchema::CurrentEntry(Context &context, UCTableState &state) {
 	if (state.entries.empty()) {
 		auto hidden = HiddenName(state, state.generation);
-		state.entries.push_back(
-		    std::make_unique<UCTableEntry>(*this, MakeTableInfo(context, state.table, hidden), hidden));
+		state.entries.push_back(std::make_unique<UCTableEntry>(*this, MakeTableInfo(context, state.table, hidden),
+		                                                       UCEntryKind::FORWARD, hidden));
 	}
 	return *state.entries.back();
+}
+
+UCTableEntry &UCSchema::OtherEntry(Context &context, UCTableState &state, std::unique_ptr<UCTableEntry> entry) {
+	std::lock_guard<std::mutex> guard(state.lock);
+	state.other_entries.push_back(std::move(entry));
+	return *state.other_entries.back();
 }
 
 void UCSchema::RefreshCredentials(Context &context, UCTableState &state) {
@@ -694,14 +1024,74 @@ void UCSchema::Attach(Context &context, UCTableState &state, const std::string &
 	                         " (" + options + ")");
 }
 
-UCTableEntry &UCSchema::Resolve(Context &context, UCTransaction &transaction, UCTableState &state) {
+UCTableEntry &UCSchema::Resolve(Context &context, UCTransaction &transaction, UCTableState &state, bool time_travel,
+                                bool for_delta) {
+	auto &database = GetUCDatabase();
+	auto &table = state.table;
+	if (state.unlisted) {
+		auto resolved = transaction.planned.find(&state);
+		if (resolved != transaction.planned.end()) {
+			return *resolved->second;
+		}
+		auto entry = std::make_unique<UCTableEntry>(*this, ReportedTableInfo(context, table), UCEntryKind::REFUSED);
+		entry->refusal = "Table '" + table.name +
+		                 "' is registered in Unity Catalog, whose listing does not have it yet; DETACH and ATTACH "
+		                 "the catalog again to read it";
+		entry->refusal_is_catalog = true;
+		auto &result = OtherEntry(context, state, std::move(entry));
+		transaction.planned[&state] = &result;
+		return result;
+	}
+	if (!time_travel && !for_delta) {
+		auto resolved = transaction.planned.find(&state);
+		if (resolved != transaction.planned.end()) {
+			return *resolved->second;
+		}
+		// Planned through Iceberg REST: opted in, not known to fail, and a table the planned files read right. The
+		// /plan request carries no version, so time travel reads the Delta log.
+		bool plan = database.ShouldTryScanPlan() && ScanPlanCanRead(table);
+		if (plan || !state.IsDelta()) {
+			// Neither has a log to bind against: the report stands in
+			ThrowIfReportCannotStandIn(table);
+			std::unique_ptr<UCTableEntry> entry;
+			if (plan) {
+				RefreshCredentials(context, state);
+				auto info = ReportedTableInfo(context, table);
+				info.SetScanFunction(database.scan_function);
+				entry = std::make_unique<UCTableEntry>(*this, info, UCEntryKind::PLANNED);
+				auto &planned = entry->planned;
+				planned.endpoint = database.scan_plan_endpoint;
+				planned.token = database.credentials.token;
+				planned.attach_name = database.attach_name;
+				planned.catalog_name = table.catalog_name;
+				planned.schema_name = table.schema_name;
+				planned.table_name = table.name;
+				planned.storage_location = table.storage_location;
+				planned.gate = database.scan_plan_gate;
+				for (auto &column : OrderedColumns(table)) {
+					planned.column_names.push_back(column.name);
+					planned.column_types.push_back(ColumnType(column));
+				}
+			} else {
+				auto info = ReportedTableInfo(context, table);
+				info.SetScanFunction(database.scan_function);
+				entry = std::make_unique<UCTableEntry>(*this, info, UCEntryKind::REFUSED);
+				entry->refusal = "Table '" + table.name + "' is of unsupported format '" + table.data_source_format +
+				                 "': without a scan plan, this build of the unity_catalog extension reads Delta "
+				                 "tables only";
+			}
+			auto &result = OtherEntry(context, state, std::move(entry));
+			transaction.planned[&state] = &result;
+			return result;
+		}
+	}
 	auto resolved = transaction.resolved.find(&state);
 	if (resolved != transaction.resolved.end()) {
 		return *resolved->second;
 	}
-	if (Lower(state.table.data_source_format) != "delta") {
-		throw NotImplementedException("Table '" + state.table.name + "' is of unsupported format '" +
-		                              state.table.data_source_format +
+	if (!state.IsDelta()) {
+		throw NotImplementedException("Table '" + table.name + "' is of unsupported format '" +
+		                              table.data_source_format +
 		                              "': this build of the unity_catalog extension reads Delta tables only");
 	}
 	// Before attaching: the attach may backfill, which needs them
@@ -715,8 +1105,8 @@ UCTableEntry &UCSchema::Resolve(Context &context, UCTransaction &transaction, UC
 			retired = state.entries.back()->hidden;
 			state.generation++;
 			auto hidden = HiddenName(state, state.generation);
-			state.entries.push_back(
-			    std::make_unique<UCTableEntry>(*this, MakeTableInfo(context, state.table, hidden), hidden));
+			state.entries.push_back(std::make_unique<UCTableEntry>(*this, MakeTableInfo(context, table, hidden),
+			                                                       UCEntryKind::FORWARD, hidden));
 			state.attached = false;
 		}
 		entry = &CurrentEntry(context, state);
@@ -733,17 +1123,69 @@ UCTableEntry &UCSchema::Resolve(Context &context, UCTransaction &transaction, UC
 			UCLog(context, LogLevel::LOG_DEBUG, "could not detach " + retired + " yet: " + ex.what());
 		}
 	}
+	if (!for_delta) {
+		// Reads bind against the log, not the catalog's description of it
+		auto log_columns = LogColumns(context, entry->hidden, table.name);
+		if (!log_columns) {
+			// Registered but never written to: nothing to resolve against yet. A lookup still finds the table, so that
+			// a CREATE sees the name taken; a read fails
+			if (!table.columns.empty()) {
+				ThrowIfReportCannotStandIn(table);
+				UCLog(context, LogLevel::LOG_WARNING,
+				      "schema.Resolve " + table.name + ": no schema in the Delta log; using the catalog's report");
+			}
+			auto info = ReportedTableInfo(context, table);
+			info.SetScanFunction(database.scan_function);
+			auto stand_in = std::make_unique<UCTableEntry>(*this, info, UCEntryKind::REFUSED);
+			stand_in->refusal = DeltaCannotReadReason(table);
+			stand_in->refusal_is_catalog = true;
+			entry = &OtherEntry(context, state, std::move(stand_in));
+		} else if (!table.columns.empty()) {
+			std::vector<std::pair<std::string, std::string>> reported;
+			auto &factory = context.GetFactory();
+			for (auto &column : OrderedColumns(table)) {
+				reported.emplace_back(column.name, ListedType(factory, column).ToText());
+			}
+			if (reported != *log_columns) {
+				UCLog(context, LogLevel::LOG_WARNING,
+				      "schema.Resolve " + table.name + ": the catalog reports (" + DescribeColumns(reported) +
+				          ") but the Delta log holds (" + DescribeColumns(*log_columns) +
+				          "); reading the log. A commit the catalog has not caught up with resolves itself; "
+				          "repeated, the registration is stale or the table was written by an engine the catalog "
+				          "does not see");
+			}
+		}
+	}
 	transaction.resolved[&state] = entry;
 	return *entry;
 }
 
 auto UCSchema::FindTable(TableFindInput &input) -> VirtualCatalogEntry * {
 	auto &context = input.GetContext();
-	auto state = FindState(context, std::string(input.GetName()));
+	auto &transaction = input.GetTransaction().Cast<UCTransaction>();
+	auto table_name = std::string(input.GetName());
+	auto state = FindState(context, table_name);
 	if (!state) {
-		return nullptr;
+		// UC may have a table the listing this session made does not: a CREATE IF NOT EXISTS must see it
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (absent.count(table_name)) {
+				return nullptr;
+			}
+		}
+		auto &database = GetUCDatabase();
+		if (!api::TableExists(context, database.catalog_name, name, table_name, database.credentials)) {
+			std::lock_guard<std::mutex> guard(lock);
+			absent.insert(table_name);
+			return nullptr;
+		}
+		Invalidate();
+		state = FindState(context, table_name);
+		if (!state) {
+			state = &AddUnlisted(table_name);
+		}
 	}
-	return &Resolve(context, input.GetTransaction().Cast<UCTransaction>(), *state);
+	return &Resolve(context, transaction, *state, input.GetAtClause() != nullptr);
 }
 
 auto UCSchema::ListTables(TableListInput &input) -> void {
@@ -757,7 +1199,9 @@ auto UCSchema::ListTables(TableListInput &input) -> void {
 		std::lock_guard<std::mutex> guard(lock);
 		EnsureLoaded(context);
 		for (auto &entry : tables) {
-			states.push_back(entry.second);
+			if (!entry.second->unlisted) {
+				states.push_back(entry.second);
+			}
 		}
 	}
 	for (auto &state : states) {
@@ -801,8 +1245,13 @@ std::string CreateTableSql(VirtualSchemaEntry::TableCreateInput &input, const st
 	for (idx_t i = 0; i < input.GetConstraintCount(); i++) {
 		columns += ", " + std::string(input.GetConstraint(i));
 	}
-	auto sql = "CREATE TABLE " + target + " (" + columns + ")";
-	auto partitions = input.GetKeys(TableClause::PARTITIONED_BY);
+	return "CREATE TABLE " + target + " (" + columns + ")";
+}
+
+//! The PARTITIONED BY and WITH clauses of a create
+std::string CreateTableClauses(const std::vector<std::string> &partitions,
+                               const std::vector<std::pair<std::string, std::string>> &options) {
+	std::string sql;
 	if (!partitions.empty()) {
 		std::string keys;
 		for (auto &key : partitions) {
@@ -820,29 +1269,46 @@ std::string CreateTableSql(VirtualSchemaEntry::TableCreateInput &input, const st
 	return sql;
 }
 
-//! Attaches `location` as `attach_options`, runs CREATE TABLE there and reads back the version 0 it wrote. The
-//! attachment is gone again when this returns, whichever way it returns.
-UCCommittedTable WriteVersionZero(Context &context, VirtualSchemaEntry::TableCreateInput &input,
-                                  const std::string &attach_name, const std::string &location,
-                                  const std::string &attach_options,
-                                  const std::vector<std::pair<std::string, std::string>> &options) {
-	auto table_name = std::string(input.GetName());
+//! How delta is attached to write a create's version 0
+std::string CreateAttachOptions(const UCDatabase &database, const std::string &schema_name,
+                                const PendingCreateAs &create) {
+	auto options = "TYPE delta, CHILD_CATALOG_MODE true, INTERNAL_TABLE_NAME " + SqlString(create.name);
+	if (create.staging) {
+		// Through this catalog's committer, as a read attaches it, minus what only an existing table has
+		options += ", UNITY_TABLE_ID " + SqlString(create.staging->table_id) + ", PARENT_CATALOG " +
+		           SqlString(database.attach_name) + ", PARENT_CATALOG_SCHEMA " + SqlString(schema_name) +
+		           ", PARENT_COMMIT true";
+	}
+	return options;
+}
+
+std::string CreateLocation(const PendingCreateAs &create) {
+	return create.staging ? RTrimSlash(create.staging->location) : *create.location;
+}
+
+//! Attaches the create's location on `connection`, runs `create_sql` there (its target named by the returned
+//! attachment) and reads back the version 0 it wrote. The attachment is gone again when this returns.
+UCCommittedTable WriteVersionZero(Context &context, Connection &connection, const UCDatabase &database,
+                                  const std::string &schema_name, const PendingCreateAs &create,
+                                  const std::string &attach_name,
+                                  const std::function<std::string(const std::string &)> &create_sql) {
+	auto location = CreateLocation(create);
 	context.AutoloadExtension("delta");
-	auto connection = context.Connect();
 	connection
-	    .Execute("ATTACH " + SqlString(location) + " AS " + SqlIdentifier(attach_name) + " (" + attach_options + ")")
+	    .Execute("ATTACH " + SqlString(location) + " AS " + SqlIdentifier(attach_name) + " (" +
+	             CreateAttachOptions(database, schema_name, create) + ")")
 	    .Drain();
 	UCCommittedTable committed;
 	try {
-		auto target = SqlIdentifier(attach_name) + ".main." + SqlIdentifier(table_name);
-		connection.Execute(CreateTableSql(input, target, options)).Drain();
-		committed = ReadCommittedTable(context, table_name, location);
+		auto target = SqlIdentifier(attach_name) + ".main." + SqlIdentifier(create.name);
+		connection.Execute(create_sql(target)).Drain();
+		committed = ReadCommittedTable(context, create.name, location);
 	} catch (...) {
 		try {
 			connection.Execute("DETACH DATABASE IF EXISTS " + SqlIdentifier(attach_name)).Drain();
 		} catch (std::exception &ex) {
 			UCLog(context, LogLevel::LOG_WARNING,
-			      "CreateTable " + table_name + " could not detach the database it wrote through: " + ex.what());
+			      "CreateTable " + create.name + " could not detach the database it wrote through: " + ex.what());
 		}
 		throw;
 	}
@@ -854,6 +1320,17 @@ bool IsAlreadyExists(const std::exception &ex) {
 	auto error = dynamic_cast<const Exception *>(&ex);
 	return error && error->GetCode() == DUCKDB_V2_ERROR_DATABASE_CATALOG &&
 	       std::string(ex.what()).find("already exists") != std::string::npos;
+}
+
+//! An error as a warning quotes it: without the response body a request failure appends
+std::string ErrorSummary(const std::exception &ex) {
+	std::string text = ex.what();
+	auto body = text.find("\nResponse body:");
+	return body == std::string::npos ? text : text.substr(0, body);
+}
+
+bool IsInterrupt(const std::exception &ex) {
+	return dynamic_cast<const InterruptException *>(&ex) != nullptr;
 }
 
 //! The `path` of every `add` action of a version 0, as the log spells it: relative to the table, URI-encoded
@@ -937,77 +1414,137 @@ std::string UCSchema::RegisteredAt(Context &context, const std::string &location
 	return std::string();
 }
 
-void UCSchema::RegisterExternalTable(Context &context, const UCCommittedTable &committed, bool created_directory) {
-	auto &database = GetUCDatabase();
-	auto qualified_name = database.catalog_name + "." + name + "." + committed.name;
-	auto &location = committed.location;
-	try {
-		api::CreateTable(context, database.catalog_name, name, committed, "EXTERNAL", database.credentials);
+void UCSchema::RemoveUnregisteredVersionZero(Context &context, const std::string &qualified_name,
+                                             const std::string &location, bool created_directory) {
+	auto owner = RegisteredAt(context, location);
+	if (!owner.empty()) {
+		KeepUnregisteredVersionZero(context, qualified_name, location, "a table is registered there: " + owner);
 		return;
-	} catch (std::exception &ex) {
-		if (!IsAlreadyExists(ex)) {
-			// A lost or unclear reply may hide a registration that went through; a refusal of the location (it overlaps
-			// managed storage) leaves open whether UC owns it
-			auto owner = RegisteredAt(context, location);
-			if (owner == name + "." + committed.name) {
-				UCLog(context, LogLevel::LOG_WARNING,
-				      "api.CreateTable " + qualified_name +
-				          " reported an error but the table is registered as written; treating it as created: " +
-				          ex.what());
-				return;
-			}
-			KeepUnregisteredVersionZero(context, qualified_name, location, ex.what());
-			throw;
-		}
-		// UC refused the name, so the registration did not land: the version 0 goes unless a table owns the location
-		auto owner = RegisteredAt(context, location);
-		if (!owner.empty()) {
-			KeepUnregisteredVersionZero(context, qualified_name, location, "a table is registered there: " + owner);
-			throw;
-		}
-		auto log_dir = location + "/_delta_log";
-		try {
-			auto fs = context.GetFileSystem();
-			idx_t removed = 0;
-			auto version_zero = log_dir + "/00000000000000000000.json";
-			if (fs.Exists(version_zero)) {
-				for (auto &path : ReadAddPaths(context, version_zero)) {
-					auto decoded = UrlDecode(path);
-					if (StartsWith(decoded, "/") || decoded.find("://") != std::string::npos ||
-					    NormalizeLocation(location + "/" + decoded).rfind(location + "/", 0) != 0) {
-						continue;
-					}
-					removed += fs.Remove(location + "/" + decoded) ? 1 : 0;
+	}
+	auto log_dir = location + "/_delta_log";
+	try {
+		auto fs = context.GetFileSystem();
+		idx_t removed = 0;
+		std::set<std::string, std::greater<std::string>> directories;
+		auto version_zero = log_dir + "/00000000000000000000.json";
+		if (fs.Exists(version_zero)) {
+			for (auto &path : ReadAddPaths(context, version_zero)) {
+				auto decoded = UrlDecode(path);
+				if (StartsWith(decoded, "/") || decoded.find("://") != std::string::npos ||
+				    NormalizeLocation(location + "/" + decoded).rfind(location + "/", 0) != 0) {
+					continue;
+				}
+				removed += fs.Remove(location + "/" + decoded) ? 1 : 0;
+				// Deepest first, so a partition directory is empty by the time its parent is looked at
+				for (auto slash = decoded.rfind('/'); slash != std::string::npos && slash > 0;
+				     slash = decoded.rfind('/', slash - 1)) {
+					directories.insert(location + "/" + decoded.substr(0, slash));
 				}
 			}
-			for (auto &file : fs.Glob(log_dir + "/00000000000000000000.*")) {
-				fs.Remove(file);
-			}
-			if (IsLocalLocation(location)) {
-				TryRemoveEmptyDirectory(context, log_dir);
-				if (created_directory) {
-					TryRemoveEmptyDirectory(context, location);
-				}
-			}
-			UCLog(context, LogLevel::LOG_DEBUG,
-			      "CreateTable " + qualified_name + " removed the unregistered version 0 at " + log_dir + " and " +
-			          std::to_string(removed) + " data files");
-		} catch (std::exception &cleanup) {
-			UCLog(context, LogLevel::LOG_WARNING,
-			      "CreateTable " + qualified_name + " could not remove the version 0 it wrote at " + log_dir +
-			          ", which blocks any later create there: " + cleanup.what());
 		}
-		Invalidate();
-		throw;
+		for (auto &file : fs.Glob(log_dir + "/00000000000000000000.*")) {
+			fs.Remove(file);
+		}
+		if (IsLocalLocation(location)) {
+			for (auto &directory : directories) {
+				TryRemoveEmptyDirectory(context, directory);
+			}
+			TryRemoveEmptyDirectory(context, log_dir);
+			if (created_directory) {
+				TryRemoveEmptyDirectory(context, location);
+			}
+		}
+		UCLog(context, LogLevel::LOG_DEBUG,
+		      "CreateTable " + qualified_name + " removed the unregistered version 0 at " + log_dir + " and " +
+		          std::to_string(removed) + " data files");
+	} catch (std::exception &cleanup) {
+		UCLog(context, LogLevel::LOG_WARNING,
+		      "CreateTable " + qualified_name + " could not remove the version 0 it wrote at " + log_dir +
+		          ", which blocks any later create there: " + cleanup.what());
 	}
 }
 
-UCTableEntry &UCSchema::CreateNewTable(Context &context, UCTransaction &transaction, TableCreateInput &input) {
+bool UCSchema::RegisterCreate(Context &context, const PendingCreateAs &create, const UCCommittedTable &committed,
+                              bool wrote_version_zero) {
 	auto &database = GetUCDatabase();
-	auto table_name = std::string(input.GetName());
-	std::optional<std::string> location;
+	auto qualified_name = database.catalog_name + "." + name + "." + create.name;
+	auto table_type = create.staging ? "MANAGED" : "EXTERNAL";
+	auto location = CreateLocation(create);
+	auto keep_staged = [&](const std::exception &ex) {
+		// UC owns the staging location and the table id is in the log: cleanup is left to UC
+		UCLog(context, LogLevel::LOG_WARNING,
+		      "CreateTable " + qualified_name + " could not confirm registration; version 0 kept at " +
+		          create.staging->location + " (staged table id " + create.staging->table_id +
+		          "): " + ErrorSummary(ex));
+	};
+	std::string table_id;
+	try {
+		table_id = api::CreateTable(context, database.catalog_name, name, committed, table_type, database.credentials);
+	} catch (std::exception &ex) {
+		if (IsInterrupt(ex)) {
+			throw;
+		}
+		if (IsAlreadyExists(ex)) {
+			// Taken between the check and the registration
+			if (create.staging) {
+				keep_staged(ex);
+			} else if (wrote_version_zero) {
+				// UC refused the name, so the registration did not land: the version 0 goes
+				RemoveUnregisteredVersionZero(context, qualified_name, location, create.created_directory);
+			}
+			Invalidate();
+			if (create.if_not_exists) {
+				return false;
+			}
+			throw;
+		}
+		// A lost or unclear reply may hide a registration that went through: the table registered under the name is the
+		// one just written if it has the staged id, or is at this location
+		bool registered = false;
+		try {
+			auto loaded = api::LoadTable(context, database.catalog_name, name, create.name, database.credentials);
+			registered = create.staging ? loaded.table_uuid == create.staging->table_id
+			                            : RTrimSlash(NormalizeLocation(loaded.location)) == location;
+			table_id = loaded.table_uuid;
+		} catch (std::exception &) {
+		}
+		if (!registered && !create.staging) {
+			registered = RegisteredAt(context, location) == name + "." + create.name;
+		}
+		if (!registered) {
+			if (create.staging) {
+				keep_staged(ex);
+			} else if (wrote_version_zero) {
+				KeepUnregisteredVersionZero(context, qualified_name, location, ex.what());
+			}
+			throw;
+		}
+		UCLog(context, LogLevel::LOG_WARNING,
+		      "api.CreateTable " + qualified_name +
+		          " reported an error but the table is registered as written; treating it as created: " +
+		          ErrorSummary(ex));
+	}
+	if (table_id.empty() && create.staging) {
+		table_id = create.staging->table_id;
+	}
+	AddCreated(committed, table_type, table_id);
+	return true;
+}
+
+UCTableEntry &UCSchema::ExistingTable(Context &context, UCTransaction &transaction, const std::string &table_name) {
+	Invalidate();
+	auto state = FindState(context, table_name);
+	if (!state) {
+		state = &AddUnlisted(table_name);
+	}
+	return Resolve(context, transaction, *state, false);
+}
+
+bool UCSchema::PrepareCreate(Context &context, TableCreateInput &input, PendingCreateAs &create) {
+	auto &database = GetUCDatabase();
+	create.name = std::string(input.GetName());
+	create.if_not_exists = input.IsIfNotExists();
 	// Delta's table properties come from what UC asks for, never from the statement
-	std::vector<std::pair<std::string, std::string>> options;
 	for (auto &option : input.GetOptions()) {
 		if (Lower(option.first) != "location") {
 			throw CatalogError("Unrecognized option \"" + option.first + "\" for a table in a " + CATALOG_TYPE +
@@ -1021,78 +1558,102 @@ UCTableEntry &UCSchema::CreateNewTable(Context &context, UCTransaction &transact
 		if (!StartsWith(text, "/") && text.find("://") == std::string::npos) {
 			throw BinderException("CREATE TABLE location must be an absolute path or a URI, found '" + text + "'");
 		}
-		location = RTrimSlash(NormalizeLocation(text));
+		create.location = RTrimSlash(NormalizeLocation(text));
 	}
+	create.partitions = input.GetKeys(TableClause::PARTITIONED_BY);
 	auto set_option = [&](const std::string &key, const std::string &value) {
-		for (auto &option : options) {
+		for (auto &option : create.options) {
 			if (option.first == key) {
 				option.second = value;
 				return;
 			}
 		}
-		options.emplace_back(key, value);
+		create.options.emplace_back(key, value);
 	};
-	auto attach_options = "TYPE delta, CHILD_CATALOG_MODE true, INTERNAL_TABLE_NAME " + SqlString(table_name);
-	if (location) {
-		// EXTERNAL: version 0 is written before UC hears of the table, so a taken name is checked first
-		if (api::TableExists(context, database.catalog_name, name, table_name, database.credentials)) {
-			Invalidate();
-			throw CatalogError("Table with name \"" + table_name + "\" already exists!");
+	if (create.location) {
+		// EXTERNAL: version 0 is written before UC hears of the table, so a taken
+		// name is checked first, unless the statement's own lookup just asked
+		bool asked;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			asked = absent.erase(create.name) > 0;
 		}
-		if (!context.GetFileSystem().Glob(*location + "/_delta_log/*").empty()) {
-			throw CatalogError("CREATE TABLE " + database.catalog_name + "." + name + "." + table_name + ": '" +
-			                   *location +
+		if (!asked && api::TableExists(context, database.catalog_name, name, create.name, database.credentials)) {
+			Invalidate();
+			if (create.if_not_exists) {
+				return false;
+			}
+			throw CatalogError("Table with name \"" + create.name + "\" already exists!");
+		}
+		// A table already there is not this statement's: judged by content, as kernel judges it
+		if (!context.GetFileSystem().Glob(*create.location + "/_delta_log/**").empty()) {
+			throw CatalogError("CREATE TABLE " + database.catalog_name + "." + name + "." + create.name + ": '" +
+			                   *create.location +
 			                   "' already holds a Delta table (its _delta_log has files); choose another "
 			                   "location");
 		}
-		auto created_directory = IsLocalLocation(*location) && !context.GetFileSystem().Stat(*location);
-		auto committed =
-		    WriteVersionZero(context, input, database.NextCreateName(), *location, attach_options, options);
-		RegisterExternalTable(context, committed, created_directory);
-	} else {
-		// MANAGED: UC allocates the location and the table id, and says what the table has to be
-		auto staging = api::CreateStagingTable(context, database.catalog_name, name, table_name, database.credentials);
-		UCLog(context, LogLevel::LOG_DEBUG,
-		      "CreateTable " + table_name + " staged table " + staging.table_id + " at " + staging.location);
-		if (!IsLocalLocation(staging.location)) {
-			auto credentials = api::GetStagingTableCredentials(context, staging.table_id, database.credentials);
-			ApplyVendedCredentials(context, "__internal_uc_" + staging.table_id, staging.location, credentials,
-			                       database.credentials.aws_region);
-		}
-		// Suggestions kernel accepts, then what UC requires (winning over a suggestion of the same key), and its
-		// protocol features as `delta.feature.<name> = supported`
-		for (auto &property : staging.suggested_properties) {
-			if (CreatableDeltaProperty(property.first)) {
-				set_option(property.first, property.second);
+		create.created_directory = IsLocalLocation(*create.location) && !context.GetFileSystem().Stat(*create.location);
+		return true;
+	}
+	// MANAGED: UC allocates the location and the table id, and says what the table has to be
+	try {
+		create.staging =
+		    api::CreateStagingTable(context, database.catalog_name, name, create.name, database.credentials);
+	} catch (std::exception &ex) {
+		if (IsAlreadyExists(ex)) {
+			Invalidate();
+			if (create.if_not_exists) {
+				return false;
 			}
 		}
-		for (auto &property : staging.required_properties) {
+		throw;
+	}
+	auto &staging = *create.staging;
+	UCLog(context, LogLevel::LOG_DEBUG,
+	      "CreateTable " + create.name + " staged table " + staging.table_id + " at " + staging.location);
+	if (!IsLocalLocation(staging.location)) {
+		auto credentials = api::GetStagingTableCredentials(context, staging.table_id, database.credentials);
+		ApplyVendedCredentials(context, "__internal_uc_" + staging.table_id, staging.location, credentials,
+		                       database.credentials.aws_region);
+	}
+	// Suggestions kernel accepts, then what UC requires (winning over a suggestion of the same key), and its protocol
+	// features as `delta.feature.<name> = supported`
+	for (auto &property : staging.suggested_properties) {
+		if (CreatableDeltaProperty(property.first)) {
 			set_option(property.first, property.second);
 		}
-		for (auto features : {&staging.reader_features, &staging.writer_features}) {
-			for (auto &feature : *features) {
-				set_option("delta.feature." + feature, "supported");
-			}
+	}
+	for (auto &property : staging.required_properties) {
+		set_option(property.first, property.second);
+	}
+	for (auto features : {&staging.reader_features, &staging.writer_features}) {
+		for (auto &feature : *features) {
+			set_option("delta.feature." + feature, "supported");
 		}
-		attach_options += ", UNITY_TABLE_ID " + SqlString(staging.table_id) + ", PARENT_CATALOG " +
-		                  SqlString(database.attach_name) + ", PARENT_CATALOG_SCHEMA " + SqlString(name) +
-		                  ", PARENT_COMMIT true";
-		auto committed = WriteVersionZero(context, input, "__unity_catalog_internal_create_" + staging.table_id,
-		                                  RTrimSlash(staging.location), attach_options, options);
-		api::CreateTable(context, database.catalog_name, name, committed, "MANAGED", database.credentials);
 	}
-	Invalidate();
-	auto state = FindState(context, table_name);
-	if (!state) {
-		throw IOException("CREATE TABLE registered '" + table_name + "' with Unity Catalog, which does not list it");
-	}
-	return Resolve(context, transaction, *state);
+	return true;
+}
+
+bool UCSchema::FinishCreateAs(Context &context, PendingCreateAs &pending, Connection &connection,
+                              const std::string &rows) {
+	auto &database = GetUCDatabase();
+	auto attach_name =
+	    pending.staging ? "__unity_catalog_internal_create_" + pending.staging->table_id : database.NextCreateName();
+	auto qualified_name = database.catalog_name + "." + name + "." + pending.name;
+	UCCommittedTable committed;
+	// Delta writes version 0 with the rows in one commit, as its own CREATE TABLE ... AS does
+	committed = WriteVersionZero(context, connection, database, name, pending, attach_name, [&](const std::string &t) {
+		return "CREATE TABLE " + t + CreateTableClauses(pending.partitions, pending.options) + " AS SELECT * FROM " +
+		       std::string("temp.main.") + rows;
+	});
+	return RegisterCreate(context, pending, committed, true);
 }
 
 auto UCSchema::CreateTable(TableCreateInput &input) -> VirtualTableEntry & {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<UCTransaction>();
-	CheckWritable(GetUCDatabase());
+	auto &database = GetUCDatabase();
+	CheckWritable(database);
 	auto creating_as = transaction.creating_as;
 	transaction.creating_as = false;
 	if (input.IsReplace()) {
@@ -1100,15 +1661,48 @@ auto UCSchema::CreateTable(TableCreateInput &input) -> VirtualTableEntry & {
 		                                            "Unity Catalog catalog"
 		                                          : "REPLACE ON CONFLICT in CreateTable");
 	}
-	auto &entry = CreateNewTable(context, transaction, input);
-	if (creating_as) {
-		transaction.created_as = &entry;
-		transaction.created_as_types.clear();
-		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
-			transaction.created_as_types.push_back(input.GetColumnType(i));
-		}
+	auto create = std::make_unique<PendingCreateAs>();
+	if (!PrepareCreate(context, input, *create)) {
+		// IF NOT EXISTS, and UC has the name though this session had not listed it: a query's rows go nowhere
+		transaction.discard_as = creating_as;
+		return ExistingTable(context, transaction, create->name);
 	}
-	return entry;
+	if (creating_as) {
+		// The table is written once the rows have all arrived, so that version 0 holds them; until then the entry only
+		// takes the rows
+		UCTable table;
+		table.name = create->name;
+		VirtualTableInfo info(create->name);
+		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+			create->column_names.emplace_back(input.GetColumnName(i));
+			create->column_types.push_back(input.GetColumnType(i));
+			info.AddColumn(create->column_names.back(), input.GetColumnType(i));
+		}
+		auto entry = std::make_unique<UCTableEntry>(*this, info, UCEntryKind::CREATING);
+		create->entry = entry.get();
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			creating.push_back(std::move(entry));
+		}
+		auto &result = *create->entry;
+		transaction.pending_as = std::move(create);
+		return result;
+	}
+	auto connection = context.Connect();
+	auto attach_name =
+	    create->staging ? "__unity_catalog_internal_create_" + create->staging->table_id : database.NextCreateName();
+	auto committed =
+	    WriteVersionZero(context, connection, database, name, *create, attach_name, [&](const std::string &target) {
+		    return CreateTableSql(input, target, {}) + CreateTableClauses(create->partitions, create->options);
+	    });
+	if (!RegisterCreate(context, *create, committed, true)) {
+		return ExistingTable(context, transaction, create->name);
+	}
+	auto state = FindState(context, create->name);
+	if (!state) {
+		throw InternalException("CREATE TABLE registered '" + create->name + "', which this session does not list");
+	}
+	return Resolve(context, transaction, *state, false);
 }
 
 //===--------------------------------------------------------------------===//
@@ -1349,7 +1943,7 @@ void CheckpointExec(TableFunction::ExecInput &input) {
 		                            table_name + "'");
 	}
 	auto &transaction = database->GetTransaction(context, false).Cast<UCTransaction>();
-	auto &entry = schema->Resolve(context, transaction, *table_state);
+	auto &entry = schema->Resolve(context, transaction, *table_state, false, true);
 	RunDetached(context, std::string(data.force ? "FORCE CHECKPOINT " : "CHECKPOINT ") + SqlIdentifier(entry.hidden));
 	vector.SetSize(1);
 	vector.SetValue(0, Value::Create(factory, true));

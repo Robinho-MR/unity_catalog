@@ -12,6 +12,7 @@
 
 #include "duckdb_cpp_extension.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -156,10 +157,10 @@ std::optional<std::string> UpdateTable(Context &context, const std::string &cata
 //! `Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG, "Table with name ... already exists!")`.
 UCStagingTable CreateStagingTable(Context &context, const std::string &catalog, const std::string &schema,
                                   const std::string &table, const UCCredentials &credentials);
-//! delta.yaml v1: POST .../delta/v1/catalogs/{catalog}/schemas/{schema}/tables, `table_type` MANAGED or EXTERNAL.
-//! A taken name throws as CreateStagingTable does.
-void CreateTable(Context &context, const std::string &catalog, const std::string &schema, const UCCommittedTable &table,
-                 const std::string &table_type, const UCCredentials &credentials);
+//! delta.yaml v1: POST .../delta/v1/catalogs/{catalog}/schemas/{schema}/tables, `table_type` MANAGED or EXTERNAL. A
+//! taken name throws as CreateStagingTable does. Returns the table id UC reports (empty if absent).
+std::string CreateTable(Context &context, const std::string &catalog, const std::string &schema,
+                        const UCCommittedTable &table, const std::string &table_type, const UCCredentials &credentials);
 //! Temporary credentials for a table: delta/v1 credentials for a catalog-managed table, else
 //! temporary-table-credentials keyed by table id
 UCTableCredentials GetTableCredentials(Context &context, const std::string &catalog, const std::string &schema,
@@ -170,6 +171,11 @@ UCTableCredentials GetStagingTableCredentials(Context &context, const std::strin
                                               const UCCredentials &credentials);
 //! A Delta `schemaString` as the `columns` of a create-table request, which spells multi-word keys with dashes
 std::string WireSchema(const std::string &schema_json);
+//! Sends one request with the bearer token; throws for no response or a non-2xx status
+HttpResponse Send(Context &context, HttpMethod method, const std::string &url, const std::string &token,
+                  const std::string &body = std::string());
+//! The credentials of an Iceberg REST / delta.yaml storage-credential `config`
+UCTableCredentials CredentialsFromConfig(const std::map<std::string, std::string> &config, const std::string &prefix);
 
 } // namespace api
 
@@ -192,16 +198,57 @@ bool ColumnHasInterval(const UCColumn &column);
 
 //! The scopes a vended secret carries for `location` (also the alternate ABFS authority spelling)
 std::vector<std::string> VendedSecretScopes(const std::string &location);
-//! Creates (or replaces) the temporary secret `name`, scoped to `location`, from vended credentials. When nothing
-//! usable was vended, drops an earlier secret of that name instead.
+//! Creates (or replaces) the secret `name` of `persist_type`, scoped to `location`, from vended credentials. When
+//! nothing usable was vended, drops an earlier secret of that name instead.
 void ApplyVendedCredentials(Context &context, const std::string &name, const std::string &location,
-                            const UCTableCredentials &credentials, const std::string &aws_region);
+                            const UCTableCredentials &credentials, const std::string &aws_region,
+                            const std::string &persist_type = "temporary");
 
 //! One spelling per storage location: `file:` dropped from a local path, `.`/`..` resolved, separators collapsed
 std::string NormalizeLocation(const std::string &location);
 //! Copies the staged commit `src` to `dst` with an exclusive create. True when it copied, false when `dst` already
 //! holds exactly that commit; throws otherwise.
 bool CopyStagedCommitToDeltaLog(Context &context, const std::string &src, const std::string &dst);
+
+//===--------------------------------------------------------------------===//
+// Scans planned through Iceberg REST (uc_v2_scan.cpp)
+//===--------------------------------------------------------------------===//
+//! Whether an attachment's scan-plan endpoint is worth asking: a failed /plan keeps scans off it for a while
+class ScanPlanGate {
+public:
+	bool ShouldTry();
+	void MarkAvailable();
+	void MarkUnavailable();
+
+private:
+	std::mutex lock;
+	bool unavailable = false;
+	std::chrono::steady_clock::time_point since;
+};
+
+//! The bind data of a planned scan of a table
+struct PlannedScanData {
+	std::string endpoint;
+	std::string token;
+	std::string attach_name;
+	std::string catalog_name;
+	std::string schema_name;
+	std::string table_name;
+	std::string storage_location;
+	//! The columns the scan returns, in order, as UC reports them, and their DuckDB types as SQL text
+	std::vector<std::string> column_names;
+	std::vector<std::string> column_types;
+	//! The pushed-down predicate as an Iceberg REST expression, or empty
+	std::string filter_json;
+	std::shared_ptr<ScanPlanGate> gate;
+};
+
+//! The scan function of planned scans: read_parquet over the files a /plan returns
+TableFunction MakePlannedScanFunction(Factory &factory);
+//! Binds a planned scan of a table
+void BindPlannedScan(VirtualTableEntry::ScanBindInput &input, PlannedScanData data);
+//! __internal_uc_plan_table_scan and uc_read_deletion_vector
+void RegisterScanFunctions(Extension &extension, Factory &factory);
 
 //===--------------------------------------------------------------------===//
 // The catalog (uc_v2_catalog.cpp)
