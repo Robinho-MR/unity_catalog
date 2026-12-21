@@ -10,6 +10,6 @@ duckdb_extension_load(unity_catalog
 # NOTE: replace with SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/../delta for local dev
 duckdb_extension_load(delta
     GIT_URL https://github.com/Robinho-MR/duckdb-delta
-    GIT_TAG e64ebe48a845d940c64f7980b8ebc7ebe22cc2be # v2-cpp-api-port 2026-12-19
+    GIT_TAG 881a15c57102617c42accc345495cdcc294714d4 # v2-cpp-api-port 2026-12-21
     SUBMODULES extension-ci-tools
 )
