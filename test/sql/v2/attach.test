@@ -14,23 +14,22 @@ ATTACH 'cat' AS uc_bogus (TYPE unity_catalog, BOGUS_OPTION 1);
 ----
 <REGEX>:.*bogus_option.*
 
-# Scan planning is not ported: the option is taken, and tables read through their Delta log, as after a failed plan
-statement ok
-SET enable_logging = true;
-
+# Scan planning through the Iceberg REST endpoint is opt-in: the option is a BOOLEAN, as in the original
 statement ok
 ATTACH 'cat' AS uc_irc (TYPE unity_catalog, USE_IRC_SCAN_PLAN true);
 
 query I
-SELECT count(*) FROM duckdb_logs() WHERE message LIKE 'ATTACH option USE_IRC_SCAN_PLAN is ignored%';
+SELECT count(*) FROM duckdb_databases() WHERE database_name = 'uc_irc';
 ----
 1
 
 statement ok
 DETACH uc_irc;
 
-statement ok
-SET enable_logging = false;
+statement error
+ATTACH 'cat' AS uc_irc_bad (TYPE unity_catalog, USE_IRC_SCAN_PLAN 'maybe');
+----
+<REGEX>:.*Could not convert string 'maybe' to BOOL.*
 
 # Nothing listens on port 1: ATTACH logs the failed default-schema lookup and succeeds
 statement ok
