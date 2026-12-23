@@ -60,8 +60,9 @@ WHERE message LIKE 'api.UpdateTable {UC_TEST_CATALOG}.cmt.{UC_TEST_MAPPED_TABLE}
 true
 
 # The internal Delta database a read attaches is the one place SQL can see where UC put the table
+# (a commit this session ratified attaches a new generation of it, whose name carries a suffix)
 statement ok
-SET VARIABLE mapped = (SELECT path FROM duckdb_databases() WHERE database_name = '__unity_catalog_internal_duck_cmt_{UC_TEST_MAPPED_TABLE}');
+SET VARIABLE mapped = (SELECT path FROM duckdb_databases() WHERE starts_with(database_name, '__unity_catalog_internal_duck_cmt_{UC_TEST_MAPPED_TABLE}') LIMIT 1);
 
 query I
 SELECT json_extract_string(metaData.configuration, '$."delta.columnMapping.mode"')
@@ -93,7 +94,7 @@ b	1
 NULL	1
 
 statement ok
-SET VARIABLE partitioned = (SELECT path FROM duckdb_databases() WHERE database_name = '__unity_catalog_internal_duck_cmt_{UC_TEST_PARTITIONED_TABLE}');
+SET VARIABLE partitioned = (SELECT path FROM duckdb_databases() WHERE starts_with(database_name, '__unity_catalog_internal_duck_cmt_{UC_TEST_PARTITIONED_TABLE}') LIMIT 1);
 
 # Every add is keyed by p's physical name. Staged commits included: the catalog may not have backfilled
 # them yet, and a backfilled one is a copy, so files are counted once each.
@@ -128,7 +129,7 @@ SELECT s.inner_s.z, s.sl[1], m['k'].b FROM duck.cmt.{UC_TEST_NESTED_TABLE} WHERE
 a	5	10
 
 statement ok
-SET VARIABLE nested = (SELECT path FROM duckdb_databases() WHERE database_name = '__unity_catalog_internal_duck_cmt_{UC_TEST_NESTED_TABLE}');
+SET VARIABLE nested = (SELECT path FROM duckdb_databases() WHERE starts_with(database_name, '__unity_catalog_internal_duck_cmt_{UC_TEST_NESTED_TABLE}') LIMIT 1);
 
 # No logical name reaches the file; field ids on the columns and every struct field, none on list elements or map
 # entries

@@ -1,0 +1,48 @@
+# name: test/sql/v2/functions.test
+# description: the functions the extension registers refuse what is not a Unity Catalog table
+# group: [v2]
+
+require unity_catalog
+
+statement error
+FROM __uc_commit_staged(catalog_name := 'nope', schema_name := 's', table_name := 't', table_id := 'id',
+    version := 1, staged_commit_path := '/x/_delta_log/_staged_commits/1.json', staged_commit_size := 1,
+    staged_commit_timestamp := 1, file_modification_time := 1);
+----
+no Unity Catalog is attached as "nope"
+
+statement error
+FROM __uc_commit_staged(catalog_name := 'nope', schema_name := 's', table_name := 't', table_id := 'id',
+    version := 1, staged_commit_path := NULL, staged_commit_size := 1, staged_commit_timestamp := 1,
+    file_modification_time := 1);
+----
+'staged_commit_path' is required
+
+statement ok
+CREATE TABLE t (i INTEGER);
+
+# a bare name takes its catalog from `USE`, and there is none yet
+statement error
+FROM unity_catalog_checkpoint_table('t');
+----
+No catalog specified
+
+statement ok
+USE memory
+
+statement error
+FROM unity_catalog_checkpoint_table('t');
+----
+Catalog not a Unity Catalog: 'memory'
+
+statement error
+FROM unity_catalog_force_checkpoint_table('a.b.c.d');
+----
+Invalid table name
+
+# The delta extension finds the commit function by name, so a parent-committed attach can be made
+require delta
+
+statement ok
+ATTACH '{TEMP_DIR}/uc_parent_commit' AS d (TYPE delta, CHILD_CATALOG_MODE true, PARENT_CATALOG 'nope',
+    PARENT_COMMIT true, UNITY_TABLE_ID 'id');

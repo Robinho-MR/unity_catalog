@@ -1,0 +1,75 @@
+# name: test/sql/v2/attach.test
+# description: attaching a Unity Catalog, without a server to talk to
+# group: [v2]
+
+require unity_catalog
+
+statement error
+ATTACH 'cat' AS uc_missing (TYPE unity_catalog, SECRET 'no_such_secret');
+----
+Secret with name "no_such_secret" not found
+
+statement error
+ATTACH 'cat' AS uc_bogus (TYPE unity_catalog, BOGUS_OPTION 1);
+----
+<REGEX>:.*bogus_option.*
+
+# Scan planning through the Iceberg REST endpoint is opt-in: the option is a BOOLEAN, as in the original
+statement ok
+ATTACH 'cat' AS uc_irc (TYPE unity_catalog, USE_IRC_SCAN_PLAN true);
+
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name = 'uc_irc';
+----
+1
+
+statement ok
+DETACH uc_irc;
+
+statement error
+ATTACH 'cat' AS uc_irc_bad (TYPE unity_catalog, USE_IRC_SCAN_PLAN 'maybe');
+----
+<REGEX>:.*Could not convert string 'maybe' to BOOL.*
+
+# Nothing listens on port 1: ATTACH logs the failed default-schema lookup and succeeds
+statement ok
+CREATE SECRET (TYPE unity_catalog, TOKEN 'secret-token', ENDPOINT 'http://127.0.0.1:1');
+
+statement ok
+ATTACH 'cat' AS uc (TYPE unity_catalog);
+
+statement error
+FROM uc.main.some_table;
+----
+Default schema for catalog 'uc' not found
+
+# Without a default schema, the catalog alone names no schema
+statement error
+USE uc;
+----
+No catalog + schema named "uc" found
+
+statement error
+FROM uc.some_schema.some_table;
+----
+<REGEX>:.*127\.0\.0\.1:1.*
+
+statement error
+CHECKPOINT uc;
+----
+unity_catalog_checkpoint_table
+
+statement ok
+DETACH uc;
+
+# The deprecated catalog type, with an explicit default schema
+statement ok
+ATTACH 'cat' AS uc_old (TYPE uc_catalog, DEFAULT_SCHEMA 'some_schema');
+
+statement error
+FROM uc_old.some_table;
+----
+<REGEX>:.*127\.0\.0\.1:1.*
+
+statement ok
+DETACH uc_old;
